@@ -9,7 +9,7 @@ from .cleaner import clean, create_restore_point, group_by_category
 from .mover import junction_move, move_strategy, plan_move, remove_junction
 from .ai import OllamaClient, plan_move_with_ai, DEFAULT_MODEL
 from .knowledge import explain, run_safe_action
-from .snapshots import load_snapshot, diff_snapshots
+from .snapshots import load_snapshot, diff_snapshots, save_snapshot
 import json as _json
 from .models import fmt_size, Risk
 
@@ -126,6 +126,7 @@ class App(tk.Tk):
     def _build_scan_tab(self):
         bar = ttk.Frame(self.scan_tab, padding=6); bar.pack(fill="x")
         ttk.Button(bar, text="Scan my drive", command=self.scan).pack(side="left")
+        ttk.Button(bar, text="Save snapshot", command=self.save_snapshot_ui).pack(side="left", padx=6)
         ttk.Button(bar, text="Clean safe items…", command=self.clean_dialog).pack(side="left", padx=6)
         self.search = ttk.Entry(bar, width=22); self.search.pack(side="left", padx=6)
         self.search.bind("<KeyRelease>", lambda e: self._render_scan())
@@ -168,9 +169,29 @@ class App(tk.Tk):
         self.status.config(text="Scanning…")
         self.progress.start(10)
         def run():
-            self.apps, self.findings = full_scan()
+            try:
+                self.apps, self.findings = full_scan()
+            except Exception as e:
+                self.after(0, lambda: self._scan_failed(e))
+                return
             self.after(0, lambda: (self.progress.stop(), self._show_scan(), self._show_apps()))
         threading.Thread(target=run, daemon=True).start()
+
+    def _scan_failed(self, e):
+        self.progress.stop()
+        self.status.config(text=f"Scan failed: {e}")
+        messagebox.showerror("Scan failed", f"{e}\n\nTry running as Administrator for a complete scan.")
+
+    def save_snapshot_ui(self):
+        if not self.apps:
+            messagebox.showinfo("Snapshot", "Scan first, then save the snapshot.")
+            return
+        path = filedialog.asksaveasfilename(title="Save snapshot", defaultextension=".json",
+                                            filetypes=[("Snapshot", "*.json")])
+        if not path:
+            return
+        save_snapshot(self.apps, self.findings, path)
+        self.status.config(text=f"Snapshot saved to {path}")
 
     def _show_scan(self):
         self._scan_rows = [(f.risk.value, f.size_bytes, f.category, f.path, f.reason) for f in self.findings]
@@ -206,7 +227,11 @@ class App(tk.Tk):
         self.nb.select(self.big_tab)
         self.status.config(text="Finding biggest files...")
         def run():
-            items = biggest_files(top=100)
+            try:
+                items = biggest_files(top=100)
+            except Exception as e:
+                self.after(0, lambda: messagebox.showerror("Biggest files", str(e)))
+                return
             def show():
                 for i in self.big_tree.get_children():
                     self.big_tree.delete(i)
@@ -220,7 +245,11 @@ class App(tk.Tk):
         self.nb.select(self.big_tab)
         self.status.config(text="Measuring folders...")
         def run():
-            items = biggest_folders(top=50)
+            try:
+                items = biggest_folders(top=50)
+            except Exception as e:
+                self.after(0, lambda: messagebox.showerror("Biggest folders", str(e)))
+                return
             def show():
                 for i in self.big_tree.get_children():
                     self.big_tree.delete(i)

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+quarantine/
+snapshots/
+report.json
+ai_log.jsonl
+clean_log.jsonl
+dist/
+build/
+*.spec

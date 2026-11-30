@@ -28,6 +28,16 @@ python -m storage_helper move --remove-junction "C:\Games\X"      :: remove a ju
 python -m storage_helper scan --ai-summary          :: one-paragraph AI summary of the scan
 ```
 
+## GUI (dark theme, tabbed workspace)
+- **Drive header cards** — C:/D:/E: usage with health-colored bars (green <70%, amber 70–90%, red >90%)
+- **Scan tab** — live search, risk (🟢🟡🔴) + drive filters, click-to-sort, color-coded rows, size bars; double-click a row for the Explain panel
+- **Biggest tab** — biggest files/folders, each annotated with an explanation
+- **Apps by drive tab** — grouped by drive with strategy badges; select an app and Move/AI act on the selection via a target-drive dropdown (no typing names); move plans open in a dialog with steps, risks, and junction warnings
+- **Diff tab** — pick two snapshots, see what grew/shrank
+- **Explain panel** — persistent bottom panel (what it is / is it safe / safe action) instead of popups
+- **Clean dialog** — per-category checkboxes + quarantine/permanent toggle; restore point attempted first
+- Status bar with scan progress; same safety rules as the CLI everywhere
+
 ## How it works
 
 ### Scanner (read-only, deletes nothing)
@@ -82,8 +92,9 @@ storage_helper/
   snapshots.py  scan snapshots + "what grew" diff
   ai.py         optional Ollama planner (advisory only, bounded manifest, validated plans)
   __main__.py   CLI (drives / biggest / explain / system-cleanup / diff / scan / clean / move)
-  gui.py        Tkinter GUI (scan, clean, biggest, explain, move, AI plan)
-tests/          unittest suite (57 tests)
+  gui.py        Tkinter GUI: tabbed dark UI (scan/biggest/apps/diff, explain panel, clean/move dialogs)
+  launcher.py   exe entry point (GUI with no args, CLI with args)
+tests/          unittest suite (59 tests)
 run.bat         GUI launcher
 ```
 

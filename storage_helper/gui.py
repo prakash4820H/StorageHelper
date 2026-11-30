@@ -8,7 +8,8 @@ from .scanner import full_scan, biggest_files, biggest_folders, list_drives, dri
 from .cleaner import clean, create_restore_point, group_by_category
 from .mover import junction_move, move_strategy, plan_move, remove_junction
 from .ai import OllamaClient, plan_move_with_ai, DEFAULT_MODEL
-from .knowledge import explain, run_safe_action
+from .knowledge import explain, run_safe_action, system_cleanup_status
+from .ai import summarize_report
 from .snapshots import load_snapshot, diff_snapshots, save_snapshot
 import json as _json
 from .models import fmt_size, Risk
@@ -127,6 +128,8 @@ class App(tk.Tk):
         bar = ttk.Frame(self.scan_tab, padding=6); bar.pack(fill="x")
         ttk.Button(bar, text="Scan my drive", command=self.scan).pack(side="left")
         ttk.Button(bar, text="Save snapshot", command=self.save_snapshot_ui).pack(side="left", padx=6)
+        ttk.Button(bar, text="System cleanup", command=self.system_cleanup_ui).pack(side="left", padx=6)
+        ttk.Button(bar, text="AI summary", command=self.ai_summary_ui).pack(side="left", padx=6)
         ttk.Button(bar, text="Clean safe items…", command=self.clean_dialog).pack(side="left", padx=6)
         self.search = ttk.Entry(bar, width=22); self.search.pack(side="left", padx=6)
         self.search.bind("<KeyRelease>", lambda e: self._render_scan())
@@ -153,6 +156,7 @@ class App(tk.Tk):
         bar = ttk.Frame(self.apps_tab, padding=6); bar.pack(fill="x")
         ttk.Button(bar, text="Move selected…", command=self.move_dialog).pack(side="left")
         ttk.Button(bar, text="AI plan (optional)", command=self.ai_plan).pack(side="left", padx=6)
+        ttk.Button(bar, text="Remove junction…", command=self.remove_junction_ui).pack(side="left", padx=6)
         ttk.Label(bar, text="Target:").pack(side="left")
         self.target_combo = ttk.Combobox(bar, values=list_drives() or ["D:"], width=7, state="readonly")
         self.target_combo.set("D:" if "D:" in list_drives() else (list_drives() or ["D:"])[0])
@@ -296,6 +300,39 @@ class App(tk.Tk):
         if messagebox.askyesno("Safe action", f"Run {' '.join(e['command'])}?"):
             res = run_safe_action(e, dry_run=False)
             messagebox.showinfo("Safe action", str(res)[:800])
+
+    # ---------- system cleanup / AI summary ----------
+    def system_cleanup_ui(self):
+        items = system_cleanup_status()
+        lines = [f"{i['name']}: {i['size_h']}" for i in items] or ["Nothing detected."]
+        if not messagebox.askyesno("System cleanup",
+                "Detected:\n" + "\n".join(lines) + "\n\nRun official DISM component cleanup? (admin, may take a while)"):
+            self.status.config(text="System cleanup cancelled.")
+            return
+        entry = {"action": "dism", "command": ["DISM.exe", "/Online", "/Cleanup-Image", "/StartComponentCleanup"], "note": ""}
+        res = run_safe_action(entry, dry_run=False)
+        messagebox.showinfo("System cleanup", str(res)[:800])
+
+    def ai_summary_ui(self):
+        if not self.apps:
+            messagebox.showinfo("AI summary", "Scan first.")
+            return
+        by = group_by_drive(self.apps)
+        text = "; ".join(f"{d}: {len(by[d])} apps, {fmt_size(sum(a.size_bytes for a in by[d]))}" for d in sorted(by))
+        self.status.config(text="Asking local AI for a summary...")
+        def run():
+            summary = summarize_report(text)
+            self.after(0, lambda: (self.status.config(text="Ready."),
+                                   messagebox.showinfo("AI summary", summary or "AI unavailable (Ollama not running?)")))
+        threading.Thread(target=run, daemon=True).start()
+
+    def remove_junction_ui(self):
+        from tkinter import simpledialog
+        path = simpledialog.askstring("Remove junction", "Junction path to remove (data is kept):")
+        if not path:
+            return
+        res = remove_junction(path)
+        messagebox.showinfo("Remove junction", str(res))
 
     # ---------- clean dialog ----------
     def clean_dialog(self):

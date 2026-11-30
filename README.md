@@ -94,7 +94,7 @@ storage_helper/
   __main__.py   CLI (drives / biggest / explain / system-cleanup / diff / scan / clean / move)
   gui.py        Tkinter GUI: tabbed dark UI (scan/biggest/apps/diff, explain panel, clean/move dialogs)
   launcher.py   exe entry point (GUI with no args, CLI with args)
-tests/          unittest suite (59 tests)
+tests/          unittest suite (63 tests, incl. GUI smoke tests)
 run.bat         GUI launcher
 ```
 
@@ -109,6 +109,46 @@ python -m unittest discover -s tests -v
 - **GUI parity:** Diff view (pick two snapshots), Biggest folders view, per-drive results — matching the CLI.
 - **Parallel scan:** `biggest` scans drives in parallel threads (I/O-bound, ~2× realistic).
 - **Open source:** MIT licensed, CI runs the test suite on GitHub Actions (`.github/workflows/ci.yml`).
+
+## Detailed report — what was built and verified
+
+### Feature inventory (all verified on a real 3-drive machine)
+| Area | What it does | Verified how |
+|---|---|---|
+| Multi-drive inventory | Registry + Program Files + Steam/Epic + drive-root apps on C:/D:/E:, deduplicated (container vs contained), grouped by drive | Real `drives`/`move --list` runs: C: 95 apps/23.8 GB, D: 18/85.6 GB, E: 7/5.0 GB |
+| Junk scanner | Temp, caches, Recycle Bins **per drive**, leftover installers, duplicates, large files, orphaned app data; 🟢🟡🔴 graded with reasons | Real `scan`: green 10.8 GB, yellow 21.4 GB, red 20.2 GB |
+| Biggest files/folders | Top-N across all drives (parallel threads), each with an explanation | Real `biggest --drive E`: Docker vhdx 16.6 GB, duplicated Ollama blobs found |
+| Explain + safe actions | 16-folder knowledge table; safe actions run official tools (DISM/cleanmgr/powercfg), never raw deletes | Unit tests + real `explain` runs |
+| Guided system cleanup | Detects Windows.old/WinSxS/hiberfil; `--yes` runs DISM component cleanup | Dry-run verified (WinSxS 3.0 GB, hiberfil 6.3 GB detected) |
+| Safe cleaner | 🟢 only, per-category approval, restore point, quarantine-first + undo log, protected paths hard-blocked | Dry-runs + blanket-`--yes` refusal verified; 4000 items/142 MB preview in one run |
+| App mover (5 strategies) | Store → launcher-aware (Steam `.acf` / Epic `.item`) → reinstall → junction (launch-verified + rollback) → hard-blocked | Dry-run plans verified on real apps (Terraria `.acf` found, Office blocked) |
+| Snapshots + diff | Timestamped JSON snapshots; `diff` groups growth by top folder/category | Two-scan diff verified |
+| Optional local AI | Bounded 1-app manifest (~1.5k tokens), strict-JSON plans, code-validated, advisory only | Real Ollama plan + scan summary verified; fake-client tests for failure modes |
+| GUI | Dark tabbed UI: drive cards, scan filters/search/sort, biggest, apps-by-drive, diff, explain panel, clean/move dialogs | Smoke-tested (launches, stays alive); 4 GUI unit tests |
+| Packaging | Single-file exe (icon, GUI+CLI dispatch), scheduled read-only snapshots, CI | Exe CLI + GUI smoke-verified; scheduler `-WhatIf` dry-run |
+
+### Safety model (why this tool doesn't break PCs)
+1. **Scanner is read-only** — it cannot delete or move anything, by construction.
+2. **Cleaner is green-only + per-category** — no blanket deletes; yellow/red are never auto-touched; protected/system/program paths are refused in code (not just UI).
+3. **Quarantine-first** — confirmed cleans move files to `./quarantine/` with undo instructions in `clean_log.jsonl`; permanent deletion needs explicit `--delete`.
+4. **Mover prefers the safest method** — launcher-native first, reinstall over junction, junction only with launch-verification and automatic rollback; drivers/security/Office/engineering software are hard-blocked even if the AI asks.
+5. **AI is advisory** — bounded context, validated JSON, blocklist enforced *after* the model replies; the model has no shell access and cannot approve its own plan.
+6. **Official tools for system cleanup** — DISM/cleanmgr/powercfg instead of hand-deleting WinSxS/Windows.old/hiberfil.
+
+### Real-machine findings (illustrative, from verification runs)
+- 16.6 GB Docker virtual disk on E: — the single biggest file
+- Ollama models stored **twice** (~26 GB of blob + `.studio_links` duplicates)
+- 455 MB in C:'s Recycle Bin + 191 MB in E:'s — invisible to OS-drive-only tools
+- Cyberpunk 2077 (62.2 GB) already on D: via Steam — no move needed
+
+### Test coverage
+63 unittest tests across scanner, cleaner safety rails, mover blocklist/fallback/rollback, AI manifest/validation/loop-cap, snapshots/diff, hardlink accounting, parallel biggest, launcher detection, and GUI smoke. Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs the same suite on Windows.
+
+### What was deliberately NOT built
+- No registry cleaner (harmful — Reddit consensus, Microsoft guidance)
+- No auto-delete scheduling (snapshots are read-only)
+- No MFT-level parsing (speed-vs-safety trade-off; see limitations)
+- No telemetry, accounts, hosting, or auto-updates
 
 ## Honest limitations
 - **Not WizTree-fast.** WizTree reads the NTFS `$MFT` directly in one sequential pass (admin, NTFS-only, C-level parser). We walk directories with Python (`os.scandir` + per-file `stat`), so we're seconds-to-a-minute on big drives, not milliseconds. The trade-off is portability and safety — no low-level disk parsing, no admin needed to scan.

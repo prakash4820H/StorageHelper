@@ -8,6 +8,7 @@ from .models import fmt_size
 
 
 def save_snapshot(apps, findings, path: Path) -> Path:
+    path = Path(path)  # the GUI/CLI file dialogs hand us strings
     data = {
         "time": datetime.now(timezone.utc).isoformat(),
         "apps": [{"name": a.name, "drive": a.drive, "size": a.size_bytes,

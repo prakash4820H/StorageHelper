@@ -141,6 +141,81 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertIn("30 days", text)
         self.assertIn("auto-purge", text)
 
+    def test_drive_filter_matches_backslash_drive_values(self):
+        self.app._scan_rows = [("green", 1, "c", r"C:\a.tmp", "r"),
+                               ("green", 1, "c", r"D:\b.tmp", "r")]
+        self.app.drive_filter.set("C:")
+        self.app._render_scan()
+        paths = [self.app.tree.item(i, "values")[3] for i in self.app.tree.get_children()]
+        self.assertEqual(paths, [r"C:\a.tmp"])
+
+    def test_risk_filter_labels_are_friendly_and_match(self):
+        self.app._scan_rows = [("green", 1, "c", r"C:\a.tmp", "r"),
+                               ("red", 1, "c", r"C:\b.dll", "r")]
+        self.assertIn("Green", self.app.risk_filter.cget("values"))
+        self.app.risk_filter.set("Green")
+        self.app._render_scan()
+        self.assertEqual(len(self.app.tree.get_children()), 1)
+
+    def test_scan_render_is_capped_for_large_results(self):
+        self.app._scan_rows = [("green", 1, "c", rf"C:\{i}.tmp", "r") for i in range(5)]
+        with patch("storage_helper.gui.MAX_SCAN_ROWS", 2), \
+             patch.object(self.app.tree, "insert") as insert:
+            self.app._render_scan()
+        self.assertEqual(insert.call_count, 2)
+        self.assertIn("Showing first 2", self.app.status.cget("text"))
+
+    def test_sort_heading_shows_direction(self):
+        self.app._scan_rows = [("green", 10, "c", r"C:\a", "r")]
+        self.app._sort_scan("size")
+        self.assertIn("▼", self.app.tree.heading("size", "text"))
+        self.app._sort_scan("size")
+        self.assertIn("▲", self.app.tree.heading("size", "text"))
+
+    def test_selected_app_matches_name_and_location(self):
+        from storage_helper.models import InstalledApp
+        self.app.apps = [InstalledApp(name="Same", install_location=r"C:\A", size_bytes=1),
+                         InstalledApp(name="Same", install_location=r"D:\B", size_bytes=2)]
+        self.app._show_apps()
+        rows = self.app.apps_tree.get_children()
+        target = next(r for r in rows
+                      if self.app.apps_tree.item(r, "values")[4] == r"D:\B")
+        self.app.apps_tree.selection_set(target)
+        self.assertEqual(self.app._selected_app().install_location, r"D:\B")
+
+    def test_every_table_has_a_vertical_scrollbar(self):
+        for tree in (self.app.tree, self.app.big_tree, self.app.apps_tree,
+                     self.app.diff_tree, self.app.q_tree):
+            self.assertTrue(str(tree.cget("yscrollcommand")), tree)
+
+    def test_explain_shows_path_and_safety_and_enables_action(self):
+        self.app.explain_selected(r"C:\Windows\WinSxS")
+        text = self.app.explain_text.get("1.0", "end")
+        self.assertIn(r"C:\Windows\WinSxS", text)
+        self.assertIn("Safe?", text)
+        self.assertEqual(str(self.app.safe_btn.cget("state")), "normal")
+
+    def test_progress_is_hidden_when_idle(self):
+        # The fixture window is withdrawn, so check the pack manager, not mapping.
+        self.assertEqual(str(self.app.progress.winfo_manager()), "")
+        self.app._progress_on()
+        self.app.update()
+        self.assertEqual(str(self.app.progress.winfo_manager()), "pack")
+        self.app._progress_off()
+        self.app.update()
+        self.assertEqual(str(self.app.progress.winfo_manager()), "")
+
+    def test_clean_dialog_scrolls_many_categories(self):
+        import tkinter as tk
+        from storage_helper.models import Finding, Risk
+        cats = [f"Category {i}" for i in range(14)]
+        self.app.findings = [Finding(c, rf"C:\Temp\{c}.tmp", 1000, Risk.GREEN, "r")
+                             for c in cats]
+        self.app.clean_dialog()
+        dialogs = [w for w in self.app.winfo_children() if isinstance(w, tk.Toplevel)]
+        self.assertTrue(dialogs)
+        dialogs[-1].destroy()
+
     def test_purge_selected_calls_the_same_purge_code(self):
         self.app._quarantine_entries = {"a.tmp": {"name": "a.tmp", "path": r"C:\q\a.tmp",
                                                   "size": 42, "original": r"C:\x\a.tmp"}}

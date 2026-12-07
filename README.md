@@ -40,14 +40,16 @@ python -m storage_helper --version
 
 ## GUI (dark theme, tabbed workspace)
 - **Drive header cards** — C:/D:/E: usage with health-colored bars (green <70%, amber 70–90%, red >90%)
-- **Scan tab** — live search, risk (🟢🟡🔴) + drive filters, click-to-sort, color-coded rows, size bars; double-click a row for the Explain panel
+- **Scan tab** — two-row toolbar with an accent primary Scan button, full-text search (`Ctrl+F`, `Esc` clears) and risk/drive filters (the drive filter matches `C:` and `C:\` alike). Click a heading to sort (▲/▼ shown); rows are risk-tinted; only the first 3,000 matches are inserted so a 46k-finding scan stays responsive (the status line says how many are hidden). Double-click or press Enter for the Explain panel, which shows the full path and the safety verdict first
 - **Biggest tab** — biggest files/folders, each annotated with an explanation
 - **Apps by drive tab** — grouped by drive with strategy badges; select an app and Move/AI act on the selection via a target-drive dropdown (no typing names); move plans open in a dialog with steps, risks, and junction warnings
 - **Diff tab** — pick two snapshots, see what grew/shrank
 - **Quarantine tab** — browse quarantined items, restore one, purge one, or empty the quarantine (purging/emptying is what actually frees space); the tab shows the auto-purge policy
 - **Explain panel** — persistent bottom panel (what it is / is it safe / safe action) instead of popups
-- **Clean dialog** — per-category checkboxes + quarantine/permanent toggle; one Recycle Bin row per drive, emptied with Windows' `Clear-RecycleBin`; a restore point is attempted first and its outcome appears in the result summary (no blocking error popups), with a Cancel option when it isn't available. Results report quarantined bytes separately from permanently freed bytes. Items Windows refuses for lack of rights are listed as "needs administrator" (not as skipped), and one prompt offers to retry **just those paths** elevated (one UAC prompt).
-- Status bar with scan progress; same safety rules as the CLI everywhere
+- **Clean dialog** — scrollable per-category checklist (every category reachable, even on a small screen) + quarantine/permanent toggle; one Recycle Bin row per drive, emptied with Windows' `Clear-RecycleBin`; a restore point is attempted first and its outcome appears in the result summary (no blocking error popups), with a Cancel option when it isn't available. Results report quarantined bytes separately from permanently freed bytes. Items Windows refuses for lack of rights are listed as "needs administrator" (not as skipped), and one prompt offers to retry **just those paths** elevated (one UAC prompt).
+- **Layout that survives small screens** — every table has a vertical scrollbar, the Explain panel and status bar are packed from the bottom up so they can never be pushed off-screen, windows have a minimum size and are centered, and the idle progress bar is hidden. Column widths keep risk, size, category and reason readable at the 1000 px minimum (long paths are shown in full in Explain). Toolbar and status text follow the active tab. `F5` rescans, `Ctrl+F` focuses search, `Esc` clears it, `Enter` opens Explain
+- **Cancel, and a safe thread hand-off** — a Cancel button appears while a scan/biggest-files/biggest-folders read is running and discards its results (read-only work; cleaning and junction moves are never interrupted mid-write). Worker threads hand results to the Tk thread through a queue polled by `after`, never by calling Tk from the thread, so the window stays responsive and no callback is lost. Actions that are already running refuse to start twice
+- **Readable dark palette** — all text/background pairs meet WCAG AA (≥4.5:1), risk rows use subtle tints instead of neon fills, and the palette is covered by tests. Windows shows crisp text on scaled displays (per-monitor DPI awareness)
 
 ## How it works
 
@@ -112,7 +114,7 @@ storage_helper/
   gui.py        Tkinter GUI: tabbed dark UI (scan/biggest/apps/diff/quarantine, explain panel, clean/move dialogs)
   launcher.py   exe entry point (GUI with no args, CLI with args)
 pyproject.toml  version, console entry point (storage-helper), ruff config
-tests/          unittest suite (188 tests, incl. GUI smoke, CLI, content-hash, elevation and real-junction tests)
+tests/          unittest suite (225 tests, incl. GUI smoke, CLI, content-hash, elevation and real-junction tests)
 run.bat         GUI launcher
 ```
 
@@ -142,7 +144,7 @@ python -m unittest discover -s tests -v
 | App mover (5 strategies) | Store → launcher-aware (Steam `.acf` / Epic `.item`) → reinstall → junction (launch-verified + rollback) → hard-blocked | Dry-run plans verified on real apps (Terraria `.acf` found, Office blocked) |
 | Snapshots + diff | Timestamped JSON snapshots; `diff` groups growth by top folder/category | Two-scan diff verified |
 | Optional local AI | Bounded 1-app manifest (~1.5k tokens), strict-JSON plans, code-validated, advisory only | Real Ollama plan + scan summary verified; fake-client tests for failure modes |
-| GUI | Dark tabbed UI: drive cards, debounced search + sortable scan columns, biggest, apps-by-drive, diff, quarantine (restore/empty), explain panel, clean/move dialogs; scanning, system-cleanup detection and long actions run on worker threads | Instantiated headlessly; tab/column/sort and cleanup-routing tests |
+| GUI | Dark tabbed UI: drive cards, debounced search + sortable scan columns, biggest, apps-by-drive, diff, quarantine (restore/purge/empty), explain panel with path + verdict, scrollable clean dialog with Cancel, themed move plan, cancellable scan/biggest with queue-based worker hand-off; scanning, system-cleanup detection and long actions run on worker threads | Driven walkthrough of every button, filter, sort, selection, dialog and cancel path against fixtures; min (1000×660) and tall (1160×900) window bounds checked; window-by-window renders; palette contrast computed in tests |
 | Packaging | Spec included (no longer gitignored), single-file exe (icon, GUI+CLI dispatch), version/entry point, scheduled timestamped snapshots, CI with ruff + tests + exe smoke | Exe CLI smoke-verified; scheduler `-WhatIf` dry-run |
 
 ### Safety model (why this tool doesn't break PCs)
@@ -160,7 +162,7 @@ python -m unittest discover -s tests -v
 - Cyberpunk 2077 (62.2 GB) already on D: via Steam — no move needed
 
 ### Test coverage
-188 unittest tests across scanner content-hash duplicate detection, drive-root app classification, quarantine honesty/purge/retention/GUI wiring, junction-move preflight/cancel/byte-verification/real-rollback/launcher-selection, Windows.old real-path detection/guidance, per-item administrator retry (including locked-file and read-only handling), cleaner safety rails/quarantine round-trips, CLI Recycle-Bin routing, mover blocklist/fallback/rollback + a real junction create-and-remove test, AI manifest/validation/loop-cap, snapshots/history pruning, hardlink accounting, parallel biggest + truncation stats, launcher detection, and GUI smoke (sortable headings, system-cleanup routing). Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs ruff, the suite, `compileall`, builds the exe from the spec and smoke-tests it on Windows.
+225 unittest tests across scanner content-hash duplicate detection, drive-root app classification, quarantine honesty/purge/retention/GUI wiring, driven GUI walkthrough (every tab/control/dialog/cancel path), GUI layout/contrast/sort/filter/scroll-cap checks, junction-move preflight/cancel/byte-verification/real-rollback/launcher-selection, Windows.old real-path detection/guidance, per-item administrator retry (including locked-file and read-only handling), cleaner safety rails/quarantine round-trips, CLI Recycle-Bin routing, mover blocklist/fallback/rollback + a real junction create-and-remove test, AI manifest/validation/loop-cap, snapshots/history pruning, hardlink accounting, parallel biggest + truncation stats, launcher detection, and GUI smoke (sortable headings, system-cleanup routing). Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs ruff, the suite, `compileall`, builds the exe from the spec and smoke-tests it on Windows.
 
 ### What was deliberately NOT built
 - No registry cleaner (harmful — Reddit consensus, Microsoft guidance)

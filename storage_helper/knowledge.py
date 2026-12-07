@@ -4,6 +4,7 @@ Never suggests hand-deleting system folders. Safe actions run the OFFICIAL
 Windows tool (DISM / cleanmgr / powercfg), never raw file deletion.
 """
 from __future__ import annotations
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,9 +38,9 @@ KNOWLEDGE = [
         "name": "Windows.old",
         "what": "Previous Windows install kept after an upgrade, for rollback.",
         "safe": "Safe to remove via Disk Cleanup after you're sure the new install is fine.",
-        "action": "cleanmgr",
-        "command": ["cleanmgr.exe", "/verylowdisk"],
-        "note": "Use Disk Cleanup > Clean up system files > Previous Windows installations.",
+        "action": "manual", "command": [],
+        "note": "Disk Cleanup > Clean up system files > Previous Windows installations "
+                "(or run cleanmgr /sageset:1, tick it, then cleanmgr /sagerun:1).",
     }),
     ("hiberfil.sys", {
         "name": "Hibernation file",
@@ -61,15 +62,15 @@ KNOWLEDGE = [
         "safe": "Generally safe to delete (files in use are skipped).",
         "action": "delete", "command": [], "note": "StorageHelper cleaner handles this as GREEN.",
     }),
-    (r"\temp", {
-        "name": "Temp folder",
-        "what": "Temporary files, recreated by apps as needed.",
-        "safe": "Safe to delete (files in use are skipped).",
-        "action": "delete", "command": [], "note": "StorageHelper cleaner handles this as GREEN.",
-    }),
     ("appdata\\local\\temp", {
         "name": "User Temp",
         "what": "Per-user temp files from apps and installers.",
+        "safe": "Safe to delete (files in use are skipped).",
+        "action": "delete", "command": [], "note": "StorageHelper cleaner handles this as GREEN.",
+    }),
+    (r"\temp\\", {
+        "name": "Temp folder",
+        "what": "Temporary files, recreated by apps as needed.",
         "safe": "Safe to delete (files in use are skipped).",
         "action": "delete", "command": [], "note": "StorageHelper cleaner handles this as GREEN.",
     }),
@@ -83,10 +84,10 @@ KNOWLEDGE = [
         "name": "Recycle Bin",
         "what": "Deleted files waiting for permanent removal.",
         "safe": "Safe to empty if you don't need to undo deletions.",
-        "action": "cleanmgr", "command": ["cleanmgr.exe", "/verylowdisk"],
-        "note": "Empty via Explorer or Disk Cleanup.",
+        "action": "manual", "command": [],
+        "note": "Use the cleaner's Recycle Bin row (Windows' Clear-RecycleBin) or Explorer.",
     }),
-    (r"\downloads", {
+    (r"\downloads\\", {
         "name": "Downloads folder",
         "what": "Files you downloaded — often installers and duplicates pile up here.",
         "safe": "Review first: installers can usually be re-downloaded.",
@@ -124,6 +125,11 @@ def explain(path: str | Path) -> dict:
     for needle, entry in KNOWLEDGE:
         if needle in p:
             return {"path": str(path), **entry}
+    # Folder itself (e.g. E:\Temp, E:\Downloads) rather than a file inside it.
+    for suffix, name in (("\\temp", "Temp folder"), ("\\downloads", "Downloads folder")):
+        if p.rstrip("\\").endswith(suffix):
+            entry = next(e for _, e in KNOWLEDGE if e["name"] == name)
+            return {"path": str(path), **entry}
     return {"path": str(path), "name": "Unknown folder",
             "what": "No knowledge entry. If you don't know what it is, don't delete it.",
             "safe": "Review first (YELLOW).",
@@ -149,19 +155,75 @@ def run_safe_action(entry: dict, dry_run: bool = True, _runner=subprocess.run) -
         return {"ok": False, "error": str(e)[:200]}
 
 
+SYSTEM_SCAN_FILE_LIMIT = 10_000_000
+
+
+def _system_size(p: Path) -> int:
+    """Full size for system cleanup; the 20k quick-scan cap would undercount WinSxS."""
+    from .scanner import dir_size_detailed
+    try:
+        if p.is_dir():
+            return dir_size_detailed(p, limit_files=SYSTEM_SCAN_FILE_LIMIT)[0]
+        return p.stat().st_size
+    except OSError:
+        return 0
+
+
+def system_windows_dir() -> Path:
+    """The real Windows directory — never assume the system drive is C:."""
+    for key in ("SystemRoot", "windir"):
+        value = os.environ.get(key)
+        if value:
+            return Path(value)
+    return Path(r"C:\Windows")
+
+
+def windows_old_path(windows_dir: Path | None = None) -> Path:
+    r"""Windows.old is a SIBLING of the Windows folder (C:\Windows.old).
+
+    Derived from the Windows directory itself, so a Windows installed on D:\ is
+    measured at D:\Windows.old instead of a hardcoded C: path.
+    """
+    base = Path(windows_dir) if windows_dir else system_windows_dir()
+    return base.parent / "Windows.old"
+
+
+def windows_old_status(windows_dir: Path | None = None) -> dict | None:
+    """Measured Windows.old entry, or None when it is absent. Read-only."""
+    p = windows_old_path(windows_dir)
+    try:
+        if not p.is_dir():
+            return None
+    except OSError:
+        return None
+    size = _system_size(p)
+    return {"name": "Windows.old", "path": str(p), "size": size,
+            "size_h": fmt_size(size), "dism": False}
+
+
 def system_cleanup_status(windows_dir: Path | None = None) -> list[dict]:
-    """Detect Windows.old / hiberfil / WinSxS sizes for guided cleanup. Read-only."""
-    from .scanner import _safe_size
-    windows_dir = windows_dir or Path(r"C:\Windows")
+    r"""Detect Windows.old / hiberfil / WinSxS sizes for guided cleanup. Read-only.
+
+    Windows.old and hiberfil.sys live next to the Windows folder (C:\Windows.old,
+    C:\hiberfil.sys), not inside it. Each path is measured once, without the
+    quick 20k-file cap (which would silently undercount WinSxS).
+    """
+    windows_dir = Path(windows_dir) if windows_dir else system_windows_dir()
+    root = windows_dir.parent
     out = []
-    for name, sub in [("Windows.old", "Windows.old"), ("WinSxS", r"WinSxS"),
-                      ("SoftwareDistribution\\Download", r"SoftwareDistribution\Download")]:
-        p = windows_dir / sub
+    old = windows_old_status(windows_dir)
+    if old:
+        out.append(old)
+    for name, p, dism in (("WinSxS", windows_dir / "WinSxS", True),
+                          ("SoftwareDistribution\\Download",
+                           windows_dir / "SoftwareDistribution" / "Download", True)):
         if p.exists():
-            out.append({"name": name, "path": str(p), "size": _safe_size(p),
-                        "size_h": fmt_size(_safe_size(p))})
-    hib = Path(r"C:\hiberfil.sys")
+            size = _system_size(p)
+            out.append({"name": name, "path": str(p), "size": size,
+                        "size_h": fmt_size(size), "dism": dism})
+    hib = root / "hiberfil.sys"
     if hib.exists():
-        out.append({"name": "hiberfil.sys", "path": str(hib), "size": _safe_size(hib),
-                    "size_h": fmt_size(_safe_size(hib))})
+        size = _system_size(hib)
+        out.append({"name": "hiberfil.sys", "path": str(hib), "size": size,
+                    "size_h": fmt_size(size), "dism": False})
     return out

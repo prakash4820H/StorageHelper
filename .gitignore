@@ -7,4 +7,3 @@ ai_log.jsonl
 clean_log.jsonl
 dist/
 build/
-*.spec

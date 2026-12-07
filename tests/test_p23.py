@@ -1,4 +1,4 @@
-import json, sys, tempfile, unittest
+import sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from storage_helper.models import Finding, InstalledApp, Risk
@@ -74,7 +74,7 @@ class CleanerDefaultTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "junk.tmp"; p.write_bytes(b"x")
             res = clean([Finding("T", str(p), 1, Risk.GREEN, "t")], confirm=True,
-                        log_path=Path(d) / "l.jsonl")
+                        quarantine=Path(d) / "q", log_path=Path(d) / "l.jsonl")
             self.assertFalse(p.exists())
             self.assertEqual(res["deleted"][0]["action"], "quarantined")
 

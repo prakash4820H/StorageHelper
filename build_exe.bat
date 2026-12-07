@@ -1,6 +1,7 @@
 @echo off
-REM Build single-file StorageHelper.exe (double-click or run from cmd)
+REM Build single-file StorageHelper.exe from the committed spec.
+REM The spec is console mode on purpose: the CLI must keep working.
 cd /d "%~dp0"
-python -m PyInstaller --onefile --windowed --name StorageHelper --icon storage_helper\icon.ico storage_helper\launcher.py
+python -m PyInstaller --noconfirm --clean StorageHelper.spec
 echo.
 echo Done: dist\StorageHelper.exe

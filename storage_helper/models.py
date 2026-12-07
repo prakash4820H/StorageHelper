@@ -1,6 +1,6 @@
 """Data models for StorageHelper."""
 from __future__ import annotations
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
@@ -43,6 +43,7 @@ class Finding:
     risk: Risk
     reason: str
     rel_path: str = ""           # relative path inside category root, if any
+    item_count: int = 1          # files inside (Recycle Bins are one aggregated row)
 
     @property
     def size_mb(self) -> float:
@@ -68,8 +69,28 @@ PROTECTED_PREFIXES = (
 PROTECTED_ANY_DRIVE = (
     "\\windows\\", "\\program files\\", "\\program files (x86)\\",
     "\\system volume information\\", "\\$recycle.bin\\", "\\recovery\\",
-    "\\config.msi\\", "\\windowsapps\\",
+    "\\config.msi\\", "\\windowsapps\\", "\\windows.old\\",
 )
+
+
+# Source trees / repos must never be treated as movable installed apps.
+PROJECT_MARKERS = (
+    ".git", ".hg", ".svn", "package.json", "pyproject.toml", "setup.py",
+    "cargo.toml", "go.mod", "requirements.txt", "node_modules", ".venv",
+    "pom.xml", "build.gradle", "composer.json", "gemfile",
+)
+
+
+def looks_like_project(path: str | Path) -> bool:
+    """True for source trees/repos — moving those via junction can destroy work."""
+    p = Path(path)
+    try:
+        if any((p / marker).exists() for marker in PROJECT_MARKERS):
+            return True
+        return any(c.is_file() and c.suffix.lower() in (".sln", ".csproj")
+                   for c in p.iterdir())
+    except OSError:
+        return False
 
 
 def is_blocklisted(app: InstalledApp) -> bool:

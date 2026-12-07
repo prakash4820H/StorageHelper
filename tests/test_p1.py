@@ -1,8 +1,11 @@
-import sys, tempfile, unittest
+import os, sys, tempfile, unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from storage_helper.scanner import biggest_files, scan_drive_junk
-from storage_helper.knowledge import explain, run_safe_action, system_cleanup_status
+from storage_helper.models import Risk, is_protected_path
+from storage_helper.scanner import biggest_files, full_scan, scan_drive_junk
+from storage_helper.knowledge import (KNOWLEDGE, explain, run_safe_action, system_cleanup_status,
+                                      system_windows_dir, windows_old_path, windows_old_status)
 
 
 class BiggestTests(unittest.TestCase):
@@ -37,13 +40,21 @@ class ExplainTests(unittest.TestCase):
         e = explain(r"C:\hiberfil.sys")
         self.assertEqual(e["action"], "powercfg")
 
-    def test_windows_old_cleanmgr(self):
+    def test_windows_old_manual_sageset(self):
         e = explain(r"C:\Windows.old")
-        self.assertEqual(e["action"], "cleanmgr")
+        self.assertEqual(e["action"], "manual")
+        self.assertIn("sageset", e["note"])
 
     def test_temp_is_delete(self):
         e = explain(r"C:\Users\x\AppData\Local\Temp\a.tmp")
         self.assertEqual(e["action"], "delete")
+        self.assertEqual(e["name"], "User Temp")  # more specific than the generic Temp entry
+
+    def test_specific_temp_paths_beat_the_generic_temp_entry(self):
+        self.assertEqual(explain(r"C:\Users\x\AppData\Local\Temp")["name"], "User Temp")
+        self.assertEqual(explain(r"C:\Windows\Temp\x.log")["name"], "Windows Temp")
+        self.assertEqual(explain(r"D:\Temp")["name"], "Temp folder")
+        self.assertEqual(explain(r"C:\Users\x\Downloads")["name"], "Downloads folder")
 
     def test_unknown_is_review_first(self):
         e = explain(r"D:\MysteryFolder")
@@ -64,18 +75,131 @@ class ExplainTests(unittest.TestCase):
         self.assertTrue(res["dry_run"]); self.assertEqual(calls, [])
 
 
+def _drive_with_windows_old(d, total_bytes=1000):
+    r"""A temp directory standing in for the drive root (C:\)."""
+    root = Path(d)
+    win = root / "Windows"; win.mkdir()
+    old = root / "Windows.old"
+    (old / "Users" / "me").mkdir(parents=True)
+    (old / "Users" / "me" / "doc.bin").write_bytes(b"x" * (total_bytes - 300))
+    (old / "setup.log").write_bytes(b"y" * 300)
+    return root, win, old
+
+
 class SystemCleanupTests(unittest.TestCase):
-    def test_detects_windows_old(self):
+    def test_detects_windows_old_next_to_windows(self):
         with tempfile.TemporaryDirectory() as d:
-            w = Path(d); (w / "Windows.old").mkdir()
-            (w / "Windows.old" / "f.dat").write_bytes(b"x" * 100)
+            _root, w, old = _drive_with_windows_old(d, 1000)
             out = system_cleanup_status(windows_dir=w)
-            self.assertTrue(any(o["name"] == "Windows.old" for o in out))
+            entry = next(o for o in out if o["name"] == "Windows.old")
+            self.assertEqual(entry["size"], 1000)
+            self.assertEqual(entry["size_h"], "1000 B")
+            self.assertEqual(Path(entry["path"]), old)
+            self.assertFalse(entry["dism"])  # DISM does not remove Windows.old
+
+    def test_the_buggy_windows_dir_child_is_not_treated_as_windows_old(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d) / "Windows"; w.mkdir()
+            decoy = w / "Windows.old"  # the old code's wrong path
+            decoy.mkdir()
+            (decoy / "fake.dat").write_bytes(b"x" * 5)
+            out = system_cleanup_status(windows_dir=w)
+            self.assertFalse(any(o["name"] == "Windows.old" for o in out))
+            self.assertIsNone(windows_old_status(w))
+
+    def test_absent_windows_old_is_reported_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d) / "Windows"; w.mkdir()
+            self.assertEqual(system_cleanup_status(windows_dir=w), [])
+            self.assertIsNone(windows_old_status(w))
+
+    def test_default_detection_uses_systemroot_not_a_hardcoded_c_drive(self):
+        with tempfile.TemporaryDirectory() as d:
+            _root, win, old = _drive_with_windows_old(d, 1000)
+            with patch.dict(os.environ, {"SystemRoot": str(win)}, clear=False):
+                self.assertEqual(system_windows_dir(), win)
+                self.assertEqual(windows_old_path(), old)
+                out = system_cleanup_status()  # no windows_dir argument
+            entry = next(o for o in out if o["name"] == "Windows.old")
+            self.assertEqual(entry["size"], 1000)
+            self.assertEqual(Path(entry["path"]), old)
+
+    def test_windows_old_only_result_has_no_dism_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            _root, win, _old = _drive_with_windows_old(d, 100)
+            out = system_cleanup_status(windows_dir=win)
+            self.assertTrue(out)
+            self.assertFalse(any(o["dism"] for o in out))
+
+    def test_winsxs_measured_once_without_the_20k_quick_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d) / "Windows"; w.mkdir()
+            (w / "WinSxS").mkdir()
+            with patch("storage_helper.scanner.dir_size_detailed",
+                       return_value=(1234, 0, 1)) as measure:
+                out = system_cleanup_status(windows_dir=w)
+            winsxs = next(o for o in out if o["name"] == "WinSxS")
+            self.assertEqual(winsxs["size"], 1234)
+            self.assertTrue(winsxs["dism"])
+            measure.assert_called_once()
+            self.assertGreaterEqual(measure.call_args.kwargs["limit_files"], 1_000_000)
+
+
+class WindowsOldGuidanceTests(unittest.TestCase):
+    def test_safe_action_is_guidance_only_and_runs_nothing(self):
+        e = explain(r"C:\Windows.old")
+        self.assertEqual(e["action"], "manual")
+        self.assertEqual(e["command"], [])
+        calls = []
+        res = run_safe_action(e, dry_run=False,
+                              _runner=lambda *a, **k: calls.append(a))
+        self.assertFalse(res["ok"])
+        self.assertIn("Disk Cleanup", res["note"])
+        self.assertEqual(calls, [])
+
+    def test_no_knowledge_entry_ever_runs_verylowdisk(self):
+        for _needle, entry in KNOWLEDGE:
+            text = " ".join(entry.get("command") or []) + " " + entry.get("note", "")
+            self.assertNotIn("verylowdisk", text.lower(), entry["name"])
+
+    def test_windows_old_entry_never_has_a_command(self):
+        entry = next(e for _n, e in KNOWLEDGE if e["name"] == "Windows.old")
+        self.assertEqual(entry["command"], [])
+        self.assertIn("sageset", entry["note"])
+
+
+class WindowsOldScanTests(unittest.TestCase):
+    def _scan(self, win):
+        with patch.dict(os.environ, {"SystemRoot": str(win)}, clear=False), \
+             patch("storage_helper.scanner.inventory_apps", return_value=[]), \
+             patch("storage_helper.scanner.scan_junk", return_value=[]), \
+             patch("storage_helper.scanner.scan_drive_junk", return_value=[]), \
+             patch("storage_helper.scanner.scan_orphans", return_value=[]):
+            return full_scan()[1]
+
+    def test_scan_lists_windows_old_as_red_informational(self):
+        with tempfile.TemporaryDirectory() as d:
+            _root, win, old = _drive_with_windows_old(d, 1000)
+            findings = self._scan(win)
+            row = next(f for f in findings if f.path == str(old))
+            self.assertEqual(row.size_bytes, 1000)
+            self.assertIs(row.risk, Risk.RED)
+            self.assertIn("Disk Cleanup", row.reason)
+
+    def test_scan_has_no_windows_old_row_when_absent(self):
+        with tempfile.TemporaryDirectory() as d:
+            win = Path(d) / "Windows"; win.mkdir()
+            self.assertEqual(self._scan(win), [])
+
+    def test_cleaner_cannot_delete_anything_inside_windows_old(self):
+        self.assertTrue(is_protected_path(r"C:\Windows.old"))
+        self.assertTrue(is_protected_path(r"C:\Windows.old\Users\me\file.tmp"))
+        self.assertTrue(is_protected_path(r"D:\Windows.old\x.dat"))
 
 
 class PerDriveJunkTests(unittest.TestCase):
     def test_recycle_bin_flagged(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory():
             # fake drive root layout via scan on a temp dir is covered by
             # scan_drive_junk only for real drives; here just check it doesn't crash
             out = scan_drive_junk(drives=["Z:"])  # nonexistent drive

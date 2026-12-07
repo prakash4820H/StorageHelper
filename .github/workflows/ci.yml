@@ -8,7 +8,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install dev tools
+        run: python -m pip install ruff pyinstaller
+      - name: Lint
+        run: ruff check storage_helper tests
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Compile check
         run: python -m compileall -q storage_helper tests
+      - name: Build exe from spec
+        run: python -m PyInstaller --noconfirm --clean StorageHelper.spec
+      - name: Smoke test packaged exe
+        run: |
+          dist\StorageHelper.exe --version
+          dist\StorageHelper.exe drives

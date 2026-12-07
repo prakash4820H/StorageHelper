@@ -21,7 +21,39 @@ def save_snapshot(apps, findings, path: Path) -> Path:
 
 
 def load_snapshot(path: Path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"not a StorageHelper snapshot: {path}")
+    return data
+
+
+def prune_snapshots(directory: Path, keep: int = 12) -> list[Path]:
+    """Delete old timestamped snapshots, keeping the newest `keep`."""
+    directory = Path(directory)
+    if keep < 1 or not directory.exists():
+        return []
+    files = sorted(directory.glob("snapshot-*.json"), reverse=True)
+    removed = []
+    for p in files[keep:]:
+        try:
+            p.unlink()
+            removed.append(p)
+        except OSError:
+            continue
+    return removed
+
+
+def save_snapshot_history(apps, findings, directory: Path, keep: int = 12,
+                          latest_name: str = "weekly.json") -> tuple[Path, Path]:
+    """Write a timestamped snapshot, prune old ones, and refresh the 'latest' copy."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    path = save_snapshot(apps, findings, directory / f"snapshot-{stamp}.json")
+    latest = directory / latest_name
+    latest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    prune_snapshots(directory, keep)
+    return path, latest
 
 
 def _top_folder(p: str) -> str:

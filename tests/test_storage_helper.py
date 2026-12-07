@@ -1,9 +1,9 @@
 """Run: python -m unittest discover -s tests -v"""
-import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -72,7 +72,8 @@ class CleanerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "junk.tmp"; p.write_bytes(b"x")
             f = [Finding("Temp", str(p), 1, Risk.GREEN, "test")]
-            res = clean(f, confirm=True, log_path=Path(d) / "log.jsonl")
+            res = clean(f, confirm=True, quarantine=Path(d) / "q",
+                        log_path=Path(d) / "log.jsonl")
             self.assertFalse(p.exists())
             self.assertEqual(len(res["deleted"]), 1)
 
@@ -90,9 +91,13 @@ class MoverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "MyGame"; src.mkdir(); (src / "game.exe").write_bytes(b"x")
             app = InstalledApp(name="MyGame", install_location=str(src))
-            res = junction_move(app, str(Path(d) / "Ddrive"), dry_run=True)
-            self.assertTrue(res["ok"])
+            target = Path(d) / "target"
+            with patch("storage_helper.mover._drive_key",
+                       side_effect=lambda p: "d:" if "target" in str(p).lower() else "e:"):
+                res = junction_move(app, str(target), dry_run=True)
+            self.assertTrue(res["ok"], res)
             self.assertTrue(src.exists())  # dry run touches nothing
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

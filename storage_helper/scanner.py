@@ -1,12 +1,16 @@
 """Phase 1: read-only scanner. Never deletes or modifies anything."""
 from __future__ import annotations
+import hashlib
 import os
 import sys
 from pathlib import Path
-from .models import Finding, InstalledApp, Risk, is_protected_path, is_store_path
+from .models import (Finding, InstalledApp, Risk, is_protected_path, is_store_path,
+                     looks_like_project)
 
-JUNK_EXTS = {".tmp", ".temp", ".log", ".bak", ".old", ".dmp", ".mdmp"}
 INSTALLER_EXTS = {".msi", ".exe", ".msix", ".appx"}
+# An installer writes its own uninstaller next to the app. That file is the only
+# drive-root evidence we accept that a folder is an installed application.
+UNINSTALLER_PREFIXES = ("unins", "uninstall")
 
 
 def dir_size(path: Path, limit_files: int = 20000) -> int:
@@ -98,29 +102,37 @@ def program_roots_for_drive(drive: str) -> list[tuple[Path, str]]:
     return [(p, s) for p, s in pairs if p.exists()]
 
 
-def _has_exe(folder: Path, depth: int = 2) -> bool:
-    """True if folder (or one sub-level) contains an .exe — likely an app."""
+def _has_uninstaller(folder: Path) -> bool:
+    """Installer evidence at the folder root (`unins000.exe`, `Uninstall X.exe`).
+
+    A bare .exe proves nothing: portable tools, self-built binaries, repos and
+    plain data folders all contain one. Only the uninstaller an installer writes
+    marks a drive-root folder as an installed application.
+    """
     try:
         for p in folder.iterdir():
-            if p.is_file() and p.suffix.lower() == ".exe":
+            if p.is_file() and p.suffix.lower() == ".exe" and \
+                    p.name.lower().startswith(UNINSTALLER_PREFIXES):
                 return True
-            if depth > 0 and p.is_dir():
-                try:
-                    if any(c.is_file() and c.suffix.lower() == ".exe" for c in p.iterdir()):
-                        return True
-                except OSError:
-                    continue
     except OSError:
         return False
     return False
 
 
-def _root_level_apps(drive: str) -> list[InstalledApp]:
-    """Apps installed directly in a drive root (e.g. D:\\VS Code, E:\\Ollama)."""
+def _root_level_apps(drive: str, known_paths: set[str] | None = None) -> list[InstalledApp]:
+    """Installs placed directly in a drive root (e.g. D:\\LM Studio).
+
+    Deliberately strict: the folder must carry an installer-written uninstaller
+    at its root AND must not look like a project/source tree. A folder that
+    merely contains an .exe within two levels (a portable tool, a repo, a data
+    folder) is user data, is not an installed app, and is never offered a
+    junction move.
+    """
     root = Path(drive + "\\")
     apps = []
     if not root.exists():
         return apps
+    known = known_paths or set()
     try:
         children = sorted(root.iterdir())
     except OSError:
@@ -128,9 +140,12 @@ def _root_level_apps(drive: str) -> list[InstalledApp]:
     for child in children:
         if not child.is_dir() or child.name.lower() in SYSTEM_ROOT_FOLDERS:
             continue
-        if _has_exe(child):
-            apps.append(InstalledApp(name=child.name, install_location=str(child),
-                                     size_bytes=_safe_size(child), source="root"))
+        if str(child).lower().rstrip("\\/") in known:
+            continue
+        if looks_like_project(child) or not _has_uninstaller(child):
+            continue
+        apps.append(InstalledApp(name=child.name, install_location=str(child),
+                                 size_bytes=_safe_size(child), source="root"))
     return apps
 
 
@@ -167,14 +182,20 @@ def inventory_drives(drives: list[str] | None = None) -> dict[str, list[Installe
         for a in _registry_apps():
             a.source = a.source or "registry"
             add(a)
+    known_paths = {_norm(a.install_location) for a in added}
     for drive in drives:
         for root, source in program_roots_for_drive(drive):
-            for child in sorted(root.iterdir()):
-                if child.is_dir():
-                    add(InstalledApp(name=child.name, install_location=str(child),
-                                     size_bytes=_safe_size(child), source=source,
-                                     is_store_app=is_store_path(child)))
-        for a in _root_level_apps(drive):
+            try:
+                children = sorted(root.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_dir() or _norm(str(child)) in known_paths:
+                    continue  # already covered by the registry (avoids double sizing)
+                add(InstalledApp(name=child.name, install_location=str(child),
+                                 size_bytes=_safe_size(child), source=source,
+                                 is_store_app=is_store_path(child)))
+        for a in _root_level_apps(drive, known_paths):
             add(a)
     for d in by_drive:
         by_drive[d].sort(key=lambda a: a.size_bytes, reverse=True)
@@ -191,8 +212,8 @@ def group_by_drive(apps: list[InstalledApp]) -> dict[str, list[InstalledApp]]:
 
 
 def inventory_apps(roots: list[Path] | None = None) -> list[InstalledApp]:
-    """All apps on all drives (registry + Program Files + Steam/Epic + drive roots).
-    Pass explicit `roots` to limit to those folders (used in tests)."""
+    """All apps on all drives (registry + Program Files + Steam/Epic + installer-managed
+    drive-root folders). Pass explicit `roots` to limit to those folders (used in tests)."""
     if roots is not None:
         apps: list[InstalledApp] = []
         for root in roots:
@@ -234,14 +255,21 @@ def _registry_apps() -> list[InstalledApp]:
                             name = get("DisplayName")
                             if not name:
                                 continue
-                            loc = get("InstallLocation")
+                            loc = get("InstallLocation").strip('"')
+                            # EstimatedSize (KB) avoids walking every install folder.
+                            try:
+                                est_kb = int(winreg.QueryValueEx(k, "EstimatedSize")[0])
+                            except (OSError, TypeError, ValueError):
+                                est_kb = 0
+                            size = est_kb * 1024 if est_kb > 0 else (
+                                _safe_size(Path(loc)) if loc else 0)
                             apps.append(InstalledApp(
                                 name=name,
                                 version=get("DisplayVersion"),
                                 publisher=get("Publisher"),
                                 install_location=loc,
                                 uninstall_string=get("UninstallString"),
-                                size_bytes=_safe_size(Path(loc.strip('"'))) if loc else 0,
+                                size_bytes=size,
                                 is_store_app=is_store_path(loc),
                             ))
                     except OSError:
@@ -251,16 +279,8 @@ def _registry_apps() -> list[InstalledApp]:
     return apps
 
 
-def _default_program_roots() -> list[Path]:
-    if sys.platform.startswith("win"):
-        return [Path(r"C:\Program Files"), Path(r"C:\Program Files (x86)"),
-                Path(os.environ.get("LOCALAPPDATA", "")) / "Programs"]
-    home = Path.home()
-    return [home / "Applications", Path("/Applications")]
-
-
 def _scan_dir(path: Path, category: str, risk: Risk, reason: str,
-              findings: list[Finding], max_depth_files: int = 20000) -> None:
+              findings: list[Finding]) -> None:
     if not path.exists():
         return
     for root, _dirs, files in os.walk(path, onerror=lambda e: None):
@@ -272,14 +292,21 @@ def _scan_dir(path: Path, category: str, risk: Risk, reason: str,
 
 def scan_junk(user_temp: Path | None = None, win_temp: Path | None = None,
               app_caches: list[Path] | None = None, downloads: Path | None = None,
-              min_large_mb: float = 100.0) -> list[Finding]:
-    """Find junk. All paths are injectable for testing."""
+              min_large_mb: float = 100.0,
+              min_dupe_bytes: int = 64 * 1024) -> list[Finding]:
+    """Find junk. All paths are injectable for testing.
+
+    Duplicate detection hashes only files >= `min_dupe_bytes` whose size is
+    shared by another file: tiny same-size files (source snippets, icons) are
+    noise and would dominate the report for almost no reclaimed space.
+    """
     if sys.platform.startswith("win"):
         user_temp = user_temp or Path(os.environ.get("TEMP", r"C:\Windows\Temp"))
         win_temp = win_temp or Path(r"C:\Windows\Temp")
         home = Path.home()
+        # %TEMP% is scanned as user_temp above — scanning it again here would
+        # double-count the same files under two categories.
         app_caches = app_caches or [
-            home / "AppData/Local/Temp",
             home / "AppData/Local/CrashDumps",
             home / "AppData/Local/Microsoft/Windows/INetCache",
         ]
@@ -299,9 +326,9 @@ def scan_junk(user_temp: Path | None = None, win_temp: Path | None = None,
         _scan_dir(c, "App caches", Risk.GREEN,
                   "Cache data; apps rebuild it automatically.", findings)
 
-    # Leftover installers + large files + empty folders in Downloads
+    # Leftover installers + large files + content-verified duplicates in Downloads
     if downloads and downloads.exists():
-        seen_sizes: dict[tuple[int, str], list[str]] = {}
+        by_size: dict[int, list[Path]] = {}
         for p in sorted(downloads.rglob("*")):
             if not p.is_file():
                 continue
@@ -312,16 +339,63 @@ def scan_junk(user_temp: Path | None = None, win_temp: Path | None = None,
             elif size >= min_large_mb * 1024 * 1024:
                 findings.append(Finding("Large files", str(p), size, Risk.YELLOW,
                                         f"Large file ({size/(1024*1024):.0f} MB) in Downloads."))
-            key = (size, p.name)
-            if size > 0:
-                seen_sizes.setdefault(key, []).append(str(p))
-        for key, paths in seen_sizes.items():
-            if len(paths) > 1:
-                for extra in paths[1:]:
-                    findings.append(Finding("Duplicate files", extra, _safe_size(Path(extra)),
-                                            Risk.YELLOW,
-                                            f"Same name and size as {paths[0]}."))
+            if size and size >= min_dupe_bytes:
+                by_size.setdefault(size, []).append(p)
+        findings.extend(_duplicate_findings(by_size))
     return findings
+
+
+def _quick_digest(path: Path, size: int, sample: int = 128 * 1024) -> str | None:
+    """Cheap candidate check: size + first/last sample. Full hash confirms."""
+    h = hashlib.blake2b(digest_size=16)
+    h.update(str(size).encode())
+    try:
+        with open(path, "rb") as fh:
+            h.update(fh.read(sample))
+            if size > sample:
+                fh.seek(max(0, size - sample))
+                h.update(fh.read(sample))
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _file_digest(path: Path, chunk_size: int = 1024 * 1024) -> str | None:
+    """Full content hash, streamed so multi-GB files never load into memory."""
+    h = hashlib.blake2b(digest_size=32)
+    try:
+        with open(path, "rb") as fh:
+            while data := fh.read(chunk_size):
+                h.update(data)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _duplicate_findings(by_size: dict[int, list[Path]]) -> list[Finding]:
+    """Flag extra copies only when their content hashes match, not just names/sizes."""
+    out: list[Finding] = []
+    for size, paths in sorted(by_size.items()):
+        if len(paths) < 2:
+            continue
+        quick: dict[str, list[Path]] = {}
+        for p in paths:
+            digest = _quick_digest(p, size)
+            if digest:
+                quick.setdefault(digest, []).append(p)
+        for candidates in quick.values():
+            if len(candidates) < 2:
+                continue
+            full: dict[str, list[Path]] = {}
+            for p in candidates:
+                digest = _file_digest(p)
+                if digest:
+                    full.setdefault(digest, []).append(p)
+            for group in full.values():
+                for extra in group[1:]:
+                    out.append(Finding("Duplicate files", str(extra), size, Risk.YELLOW,
+                                       f"Identical content (BLAKE2b) to {group[0]}."))
+    return out
 
 
 def scan_orphans(appdata: Path | None = None, programdata: Path | None = None,
@@ -357,15 +431,18 @@ def scan_orphans(appdata: Path | None = None, programdata: Path | None = None,
 SKIP_WALK_DIRS = {"system volume information", "windows", "$recycle.bin"}
 
 
-def _biggest_in_root(root: Path, top: int, max_files: int) -> list[tuple[int, str]]:
+def _biggest_in_root(root: Path, top: int, max_files: int
+                     ) -> tuple[list[tuple[int, str]], int, bool]:
     import heapq
     heap: list[tuple[int, str]] = []
     count = 0
+    truncated = False
     for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
         dirs[:] = [d for d in dirs if d.lower() not in SKIP_WALK_DIRS]
         for f in files:
             count += 1
             if count > max_files:
+                truncated = True
                 break
             p = Path(dirpath) / f
             try:
@@ -377,15 +454,17 @@ def _biggest_in_root(root: Path, top: int, max_files: int) -> list[tuple[int, st
                 heapq.heappush(heap, item)
             elif sz > heap[0][0]:
                 heapq.heapreplace(heap, item)
-        if count > max_files:
+        if truncated:
             break
-    return heap
+    return heap, min(count, max_files), truncated
 
 
 def biggest_files(roots: list[Path] | None = None, top: int = 100,
-                  max_files_per_root: int = 100000, workers: int = 4) -> list[tuple[int, str]]:
+                  max_files_per_root: int = 100000, workers: int = 4,
+                  stats: dict | None = None) -> list[tuple[int, str]]:
     """Top-N largest files across roots (default: all drives). Read-only.
-    Roots are scanned in parallel threads (I/O-bound)."""
+    Roots are scanned in parallel threads (I/O-bound). Pass `stats` to learn
+    whether the per-root file cap cut the scan short."""
     from concurrent.futures import ThreadPoolExecutor
     if roots is None:
         roots = [Path(d + "\\") for d in list_drives()]
@@ -395,7 +474,12 @@ def biggest_files(roots: list[Path] | None = None, top: int = 100,
             parts = list(ex.map(lambda r: _biggest_in_root(r, top, max_files_per_root), roots))
     else:
         parts = [_biggest_in_root(r, top, max_files_per_root) for r in roots]
-    merged = sorted([item for part in parts for item in part], reverse=True)[:top]
+    merged = sorted([item for part in parts for item in part[0]], reverse=True)[:top]
+    if stats is not None:
+        stats.update({"truncated": any(t for _, _, t in parts),
+                      "files_scanned": sum(c for _, c, _ in parts),
+                      "max_files_per_root": max_files_per_root,
+                      "roots": [str(r) for r in roots]})
     return merged
 
 
@@ -417,8 +501,18 @@ def biggest_folders(roots: list[Path] | None = None, top: int = 30) -> list[tupl
     return sorted(out, reverse=True)[:top]
 
 
+def _recycle_bin_finding(drive: str, recycle: Path) -> Finding | None:
+    """One aggregated row per Recycle Bin (tens of thousands of files otherwise)."""
+    size, _saved, count = dir_size_detailed(recycle, limit_files=10_000_000)
+    if not count and not size:
+        return None
+    return Finding(f"Recycle Bin ({drive}:)", str(recycle), size, Risk.GREEN,
+                   f"{count:,} deleted items — emptied with Windows' Clear-RecycleBin.",
+                   item_count=max(count, 1))
+
+
 def scan_drive_junk(drives: list[str] | None = None) -> list[Finding]:
-    """Per-drive temp + Recycle Bin findings (Storage Sense only does C:)."""
+    """Per-drive temp + aggregated Recycle Bin findings (Storage Sense only does C:)."""
     findings: list[Finding] = []
     for drive in (drives or list_drives()):
         d = drive.rstrip(":\\/")
@@ -426,19 +520,42 @@ def scan_drive_junk(drives: list[str] | None = None) -> list[Finding]:
                   "Drive temp folder; safe to clear.", findings)
         recycle = Path(f"{d}:\\$Recycle.Bin")
         if recycle.exists():
-            _scan_dir(recycle, f"Recycle Bin ({d}:)", Risk.GREEN,
-                      "Deleted files in Recycle Bin; safe to empty.", findings)
+            row = _recycle_bin_finding(d, recycle)
+            if row is not None:
+                findings.append(row)
     return findings
+
+
+def dedupe_findings(findings: list[Finding]) -> list[Finding]:
+    """Keep the first finding per path so overlapping roots don't double-count."""
+    seen: set[str] = set()
+    out: list[Finding] = []
+    for f in findings:
+        key = f.path.lower().rstrip("\\")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out
 
 
 def full_scan(**kwargs) -> tuple[list[InstalledApp], list[Finding]]:
     apps = inventory_apps(kwargs.pop("program_roots", None))
     installed_names = {a.name for a in apps}
-    findings = scan_junk(**kwargs) + scan_drive_junk() + scan_orphans(installed_names=installed_names)
+    findings = dedupe_findings(
+        scan_junk(**kwargs) + scan_drive_junk() + scan_orphans(installed_names=installed_names))
     # RED: program folders themselves are informational only
     for a in apps:
         if a.install_location and is_protected_path(a.install_location):
             findings.append(Finding("Installed apps (protected)", a.install_location,
                                     a.size_bytes, Risk.RED,
                                     f"{a.name} — system/protected location, move only via reinstall."))
+    # RED: a previous Windows install is removed only through Disk Cleanup guidance.
+    from .knowledge import windows_old_status
+    old = windows_old_status()
+    if old:
+        findings.append(Finding(
+            "Windows.old (previous install)", old["path"], old["size"], Risk.RED,
+            "Previous Windows install — remove it via Disk Cleanup > Clean up system files "
+            "(Previous Windows installations); never delete it by hand."))
     return apps, sorted(findings, key=lambda f: f.size_bytes, reverse=True)

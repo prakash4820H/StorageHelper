@@ -48,15 +48,6 @@ class OllamaClient:
             data = json.loads(resp.read().decode())
         return data.get("message", {}).get("content", "")
 
-    def available(self, model: str = DEFAULT_MODEL) -> bool:
-        try:
-            req = urllib.request.Request(f"{self.base_url}/api/tags")
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode())
-            return any(m.get("name", "").startswith(model.split(":")[0]) for m in data.get("models", []))
-        except Exception:
-            return False
-
 
 def _log_ai(record: dict, log_path: Path | None = None) -> None:
     log_path = log_path or Path("ai_log.jsonl")

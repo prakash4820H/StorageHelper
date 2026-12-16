@@ -7,8 +7,9 @@ from storage_helper.__main__ import main
 from storage_helper.cleaner import (clean, empty_quarantine, list_quarantine,
                                     restore_quarantine)
 from storage_helper.models import Finding, InstalledApp, Risk
-from storage_helper.mover import (_default_launcher, _verify_tree, find_main_exe,
-                                  junction_move, remove_junction)
+from storage_helper.mover import (_copy_tree, _create_junction, _default_launcher,
+                                  _probe_running_processes, _verify_tree,
+                                  _walk_error, find_main_exe, junction_move, remove_junction)
 from storage_helper.scanner import _recycle_bin_finding, biggest_files
 from storage_helper.snapshots import prune_snapshots, save_snapshot_history
 
@@ -305,6 +306,20 @@ class RealJunctionTests(unittest.TestCase):
             remove_junction(src)
             real_rmtree(backup)
 
+    def test_missing_main_executable_is_reported_not_silently_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "Game"; src.mkdir()
+            (src / "data.bin").write_bytes(b"x" * 100)
+            app = InstalledApp(name="Game", install_location=str(src), size_bytes=100)
+            with patch("storage_helper.mover._drive_key", side_effect=_cross_drive):
+                res = junction_move(app, str(Path(d) / "target"), dry_run=False,
+                                    _launcher=lambda exe: True,
+                                    _process_probe=lambda p: [])
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res["launch_verified"])
+            self.assertIn("no main executable", res["warning"])
+            remove_junction(src)
+
 
 class LauncherSelectionTests(unittest.TestCase):
     def test_name_match_beats_the_biggest_binary(self):
@@ -348,6 +363,21 @@ class LauncherSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(_default_launcher(Path(d) / "nope.exe", wait=0.2))
 
+    @unittest.skipUnless(sys.platform.startswith("win"), "cmd.exe launchers")
+    def test_exit_zero_without_a_surviving_process_is_not_a_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "stub.cmd"
+            script.write_text("@exit /b 0\r\n")
+            self.assertFalse(_default_launcher(script, wait=1.0, probe=lambda p: []))
+
+    def test_process_probe_uses_a_folder_boundary(self):
+        class R:
+            stdout = ""
+        with patch("storage_helper.mover.subprocess.run", return_value=R()) as run:
+            self.assertEqual(_probe_running_processes(Path(r"C:\App")), [])
+        script = run.call_args.args[0][-1]
+        self.assertIn("StartsWith('C:\\App\\'", script)
+
 
 class CopyVerificationTests(unittest.TestCase):
     def test_same_size_content_change_is_caught(self):
@@ -378,6 +408,155 @@ class CopyVerificationTests(unittest.TestCase):
             ok, detail = _verify_tree(src, dest)
             self.assertFalse(ok)
             self.assertIn("size/file mismatch", detail)
+
+    def test_links_are_copied_and_verified_explicitly(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "src"; dest = Path(d) / "dest"
+            src.mkdir(); (src / "real.txt").write_text("ok")
+            try:
+                os.symlink(src / "real.txt", src / "link.txt")
+            except (OSError, NotImplementedError):
+                self.skipTest("file symlinks are not available here")
+            _copy_tree(src, dest)
+            ok, detail = _verify_tree(src, dest)
+            self.assertTrue(ok, detail)
+            self.assertIn("links verified", detail)
+
+    def test_missing_copied_link_is_a_verification_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "src"; dest = Path(d) / "dest"
+            src.mkdir(); dest.mkdir()
+            (src / "real.txt").write_text("ok")
+            try:
+                os.symlink(src / "real.txt", src / "link.txt")
+            except (OSError, NotImplementedError):
+                self.skipTest("file symlinks are not available here")
+            ok, detail = _verify_tree(src, dest)
+            self.assertFalse(ok)
+            self.assertIn("link mismatch", detail)
+
+    def test_unreadable_directory_is_not_ignored(self):
+        with self.assertRaises(OSError):
+            _walk_error(OSError("access denied"))
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "src"; dest = Path(d) / "dest"
+            src.mkdir(); dest.mkdir()
+
+            def fake_walk(root, onerror=None, **kw):
+                if onerror:
+                    onerror(OSError("access denied"))
+                return iter(())
+
+            with patch("storage_helper.mover.os.walk", side_effect=fake_walk):
+                ok, detail = _verify_tree(src, dest)
+            self.assertFalse(ok)
+            self.assertIn("unreadable folder", detail)
+
+    def test_junction_creation_uses_win32_not_cmd_shell(self):
+        import subprocess as _sp
+        import types
+        calls = []
+        fake = types.SimpleNamespace(CreateJunction=lambda t, lp: calls.append((t, lp)))
+        with tempfile.TemporaryDirectory() as d:
+            link = Path(d) / "a & b (x)"; target = Path(d) / "t %x%"
+            with patch.dict(sys.modules, {"_winapi": fake}):
+                _create_junction(link, target, _sp.run)
+        self.assertEqual(calls, [(str(target), str(link))])
+
+
+class CliMoveAndExitCodeTests(unittest.TestCase):
+    def _apps(self):
+        return [InstalledApp(name="Code", install_location=r"C:\Apps\Code",
+                             uninstall_string=r"C:\Apps\Code\u.exe"),
+                InstalledApp(name="Code::Blocks", install_location=r"C:\Apps\Blocks"),
+                InstalledApp(name="Alpha", install_location=r"C:\Apps\Alpha"),
+                InstalledApp(name="Beta", install_location=r"C:\Apps\Beta")]
+
+    def _ok_result(self, **extra):
+        res = {"deleted": [], "skipped": [], "bytes": 0, "quarantined_bytes": 0,
+               "freed_bytes": 0, "quarantine": "", "needs_admin": []}
+        res.update(extra)
+        return res
+
+    def test_move_without_app_is_refused(self):
+        import io, contextlib
+        err = io.StringIO()
+        with patch("storage_helper.__main__.inventory_apps", return_value=self._apps()), \
+             patch("storage_helper.__main__.junction_move") as move, \
+             contextlib.redirect_stderr(err):
+            rc = main(["move", "--target", "D:", "--yes"])
+        self.assertEqual(rc, 1)
+        move.assert_not_called()
+        self.assertIn("--app", err.getvalue())
+
+    def test_exact_case_insensitive_name_wins(self):
+        import io, contextlib
+        out = io.StringIO()
+        with patch("storage_helper.__main__.inventory_apps", return_value=self._apps()), \
+             patch("storage_helper.__main__.move_strategy", return_value="reinstall"), \
+             patch("storage_helper.__main__.plan_move",
+                   return_value={"app": "Code", "strategy": "reinstall"}), \
+             contextlib.redirect_stdout(out):
+            rc = main(["move", "--app", "code"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Code: strategy", out.getvalue())
+        self.assertNotIn("Code::Blocks: strategy", out.getvalue())
+
+    def test_ambiguous_substring_is_rejected(self):
+        import io, contextlib
+        err = io.StringIO()
+        with patch("storage_helper.__main__.inventory_apps", return_value=self._apps()), \
+             contextlib.redirect_stderr(err):
+            rc = main(["move", "--app", "a"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Ambiguous", err.getvalue())
+
+    def test_clean_returns_one_when_items_were_skipped(self):
+        f = Finding("T", r"C:\Temp\x.tmp", 1, Risk.GREEN, "t")
+        with patch("storage_helper.__main__.full_scan", return_value=([], [f])), \
+             patch("storage_helper.__main__.create_restore_point",
+                   return_value=(False, "skipped")), \
+             patch("storage_helper.__main__.clean",
+                   return_value=self._ok_result(skipped=[{"path": f.path, "why": "category"}])):
+            self.assertEqual(main(["clean", "--category", "T", "--yes"]), 1)
+
+    def test_clean_returns_one_when_recycle_bin_fails(self):
+        f = Finding("Recycle Bin (E:)", r"E:\$Recycle.Bin", 1, Risk.GREEN, "t")
+        with patch("storage_helper.__main__.full_scan", return_value=([], [f])), \
+             patch("storage_helper.__main__.clean", return_value=self._ok_result()), \
+             patch("storage_helper.__main__.empty_recycle_bins",
+                   return_value={"E": {"ok": False, "message": "access denied"}}):
+            self.assertEqual(main(["clean", "--category", "Recycle Bin (E:)", "--yes"]), 1)
+
+    def test_move_remove_junction_failure_returns_one(self):
+        with patch("storage_helper.__main__.inventory_apps", return_value=[]), \
+             patch("storage_helper.__main__.remove_junction",
+                   return_value={"ok": False, "error": "not a junction"}):
+            self.assertEqual(main(["move", "--remove-junction", r"C:\x"]), 1)
+
+    def test_explain_run_failure_returns_one(self):
+        entry = {"name": "X", "what": "w", "safe": "s", "note": "n",
+                 "command": ["cleanmgr"]}
+        with patch("storage_helper.__main__.explain", return_value=entry), \
+             patch("storage_helper.__main__.run_safe_action",
+                   return_value={"ok": False, "error": "failed"}):
+            self.assertEqual(main(["explain", "X", "--run"]), 1)
+
+    def test_system_cleanup_dism_failure_returns_one(self):
+        items = [{"name": "WinSxS", "path": r"C:\Windows\WinSxS", "size": 1,
+                  "size_h": "1 B", "dism": True}]
+        with patch("storage_helper.__main__.system_cleanup_status", return_value=items), \
+             patch("storage_helper.__main__.run_safe_action",
+                   return_value={"ok": False, "error": "dism failed"}):
+            self.assertEqual(main(["system-cleanup", "--yes"]), 1)
+
+    def test_biggest_accepts_all_normal_drive_spellings(self):
+        for spelling in ["D:", "D:\\", "D", "D:/"]:
+            with self.subTest(drive=spelling):
+                with patch("storage_helper.__main__.biggest_files", return_value=[]) as big:
+                    rc = main(["biggest", "--drive", spelling])
+                self.assertEqual(rc, 0)
+                self.assertEqual(big.call_args.kwargs["roots"], [Path("D:\\")])
 
 
 if __name__ == "__main__":

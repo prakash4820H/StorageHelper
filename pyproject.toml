@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "storagehelper"
-version = "1.1.0"
+version = "1.2.0"
 description = "Read-only Windows storage scanner, safe per-category cleaner, and app mover with launch-verified rollback"
 readme = "README.md"
 requires-python = ">=3.11"

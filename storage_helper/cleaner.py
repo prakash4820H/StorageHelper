@@ -20,6 +20,7 @@ import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+from .filesystem import is_cloud_placeholder
 from .models import Finding, Risk, is_protected_path
 
 # Only Checkpoint-Computer: enabling System Protection behind the user's back is
@@ -171,6 +172,9 @@ def delete_one(path: str | Path, *, quarantine: Path | None = None,
     if not p.exists():
         rec["why"] = "not found (already removed)"
         return rec
+    if is_cloud_placeholder(p):
+        rec["why"] = "cloud-only placeholder — skipped to avoid downloading it"
+        return rec
     stamp = stamp or datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
 
     def _remove() -> tuple[str, str]:
@@ -204,9 +208,14 @@ def delete_one(path: str | Path, *, quarantine: Path | None = None,
         moved = _entry_size(Path(dest_s))  # what actually landed in quarantine
     rec.update({"ok": True, "action": action, "dest": dest_s, "bytes": moved})
     if log_path is not None:
-        _log(Path(log_path), {"action": action, "path": str(path), "bytes": rec["bytes"],
-                              "quarantine_dest": dest_s,
-                              "undo": f"move '{dest_s}' back to '{path}'" if dest_s else "none (deleted)"})
+        err = _log(Path(log_path), {"action": action, "path": str(path), "bytes": rec["bytes"],
+                                   "quarantine_dest": dest_s,
+                                   "undo": f"move '{dest_s}' back to '{path}'" if dest_s else "none (deleted)"})
+        if err:
+            # The file was already removed/moved: keep the operation result and
+            # report that the undo record could not be written.
+            rec["log_error"] = err
+            rec["warning"] = err
     return rec
 
 
@@ -226,9 +235,17 @@ def recycle_bin_command(letter: str) -> str:
     """
     return (
         "$ErrorActionPreference = 'Stop';"
+        f"function Get-ShBinCount {{ try {{ $p = '{letter}:\\$Recycle.Bin'; "
+        "@(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction Stop | "
+        "Where-Object { $_.Name -ne 'desktop.ini' }).Count } catch { "
+        "if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 0 } else { -1 } } };"
+        "$before = Get-ShBinCount; $err = '';"
         f"try {{ Clear-RecycleBin -DriveLetter {letter} -Force }} catch {{ }};"
-        f"try {{ Clear-RecycleBin -DriveLetter {letter} -Force; 'emptied' }}"
-        " catch { $_.Exception.Message }"
+        f"try {{ Clear-RecycleBin -DriveLetter {letter} -Force }} catch {{ $err = $_.Exception.Message }};"
+        "$after = Get-ShBinCount;"
+        "if ($after -eq 0) { if ($before -eq 0) { 'SH_EMPTY' } else { 'SH_EMPTIED' } } "
+        "elseif ($after -lt 0) { if ($err) { $err } else { 'SH_UNKNOWN' } } "
+        "elseif ($err) { $err } else { 'SH_FAILED' }"
     )
 
 
@@ -263,14 +280,16 @@ def empty_recycle_bins(drives, dry_run: bool = True) -> dict[str, dict]:
             continue
         lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
         tail = lines[-1] if lines else ""
-        if tail == "emptied":
+        # Our own markers are language-independent, so localized Windows
+        # messages ("already empty" in another language) still parse correctly.
+        if "SH_EMPTIED" in lines or tail == "emptied":
             results[letter] = {"ok": True, "message": "emptied"}
             continue
-        raw_err = tail or f"{r.stderr or ''}\n{r.stdout or ''}"
-        if "already empty" in raw_err.lower():
+        if "SH_EMPTY" in lines or "already empty" in tail.lower():
             results[letter] = {"ok": True, "message": "already empty"}
-        else:
-            results[letter] = {"ok": False, "message": _one_line(raw_err)}
+            continue
+        raw_err = "" if tail == "SH_UNKNOWN" else (tail or f"{r.stderr or ''}\n{r.stdout or ''}")
+        results[letter] = {"ok": False, "message": _one_line(raw_err) or "recycle bin was not emptied"}
     return results
 
 
@@ -281,9 +300,16 @@ def group_by_category(findings: list[Finding]) -> dict[str, list[Finding]]:
     return dict(out)
 
 
-def _log(log_path: Path, record: dict) -> None:
-    with open(log_path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(), **record}) + "\n")
+def _log(log_path: Path, record: dict) -> str:
+    """Append one JSON log record. Returns an error text on failure, never raises."""
+    try:
+        lp = Path(log_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        with open(lp, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(), **record}) + "\n")
+        return ""
+    except (OSError, TypeError, ValueError) as exc:
+        return f"could not write log {log_path}: {exc}"
 
 
 def _unique_dest(root: Path, stamp: str, name: str) -> Path:
@@ -312,6 +338,7 @@ def clean(findings: list[Finding], log_path: Path | None = None,
     log_path = log_path or Path(LOG_NAME)
     result = {"dry_run": not confirm, "deleted": [], "skipped": [], "bytes": 0,
               "quarantined_bytes": 0, "freed_bytes": 0, "needs_admin": [],
+              "warnings": [],
               "permanent": bool(permanent),
               "categories": sorted(categories) if categories else "all-green",
               "quarantine": ""}
@@ -343,6 +370,10 @@ def clean(findings: list[Finding], log_path: Path | None = None,
         if not p.exists():
             result["skipped"].append({"path": f.path, "why": "not found (already removed)"})
             continue
+        if is_cloud_placeholder(p):
+            result["skipped"].append(
+                {"path": f.path, "why": "cloud-only placeholder — not downloaded or cleaned"})
+            continue
         if not confirm:
             result["deleted"].append({"path": f.path, "would_quarantine": not permanent})
             result["bytes"] += f.size_bytes
@@ -353,9 +384,12 @@ def clean(findings: list[Finding], log_path: Path | None = None,
         if rec["ok"]:
             if rec["action"] == "quarantined" and not result["quarantine"]:
                 result["quarantine"] = str(q_root)
-            result["deleted"].append({
-                "path": f.path, "action": rec["action"], "bytes": rec["bytes"],
-                "quarantine_name": Path(rec["dest"]).name if rec["dest"] else ""})
+            entry = {"path": f.path, "action": rec["action"], "bytes": rec["bytes"],
+                     "quarantine_name": Path(rec["dest"]).name if rec["dest"] else ""}
+            if rec.get("log_error"):
+                entry["warning"] = rec["log_error"]
+                result["warnings"].append({"path": f.path, "why": rec["log_error"]})
+            result["deleted"].append(entry)
             result["bytes"] += rec["bytes"]
             key = "quarantined_bytes" if rec["action"] == "quarantined" else "freed_bytes"
             result[key] += rec["bytes"]
@@ -423,36 +457,110 @@ def list_quarantine(root: Path | None = None, log_path: Path | None = None) -> l
 
 
 def restore_quarantine(dest: str | Path, log_path: Path | None = None,
-                       overwrite: bool = False) -> dict:
-    """Move one quarantined entry back to the path recorded in the undo log."""
+                       overwrite: bool = False, root: Path | None = None) -> dict:
+    """Move one logged quarantined entry back to its recorded original path.
+
+    `dest` must be the exact full path recorded as `quarantine_dest` (not just a
+    file with the same basename) and must resolve inside the quarantine folder.
+    The original path is re-checked before anything moves. Overwrite is done by
+    renaming the existing target to a backup first and restoring it on error.
+    """
     dest = Path(dest)
-    if not dest.exists():
-        return {"ok": False, "error": f"not found: {dest}"}
     log_path = Path(log_path or LOG_NAME)
-    original = ""
+    try:
+        abs_dest = Path(os.path.abspath(dest))
+        resolved_dest = dest.resolve(strict=False)
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    is_junction = getattr(os.path, "isjunction", None)
+    try:
+        if dest.is_symlink() or (is_junction is not None and is_junction(dest)):
+            return {"ok": False, "error": "refusing to restore a link"}
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    record = None
+    logged_dest = None
     for rec in reversed(_log_records(log_path)):
-        if rec.get("action") == "quarantined" and \
-                Path(rec.get("quarantine_dest") or "").name == dest.name:
-            original = rec.get("path", "")
+        if rec.get("action") != "quarantined":
+            continue
+        logged = rec.get("quarantine_dest") or ""
+        if not logged:
+            continue
+        try:
+            # Exact full logged path only: a same-named file elsewhere is rejected.
+            if os.path.normcase(str(Path(os.path.abspath(logged)))) != os.path.normcase(str(abs_dest)):
+                continue
+            logged_resolved = Path(logged).resolve(strict=False)
+            if logged_resolved != resolved_dest:
+                continue
+            record = rec
+            logged_dest = logged_resolved
             break
+        except OSError:
+            continue
+    if record is None or logged_dest is None:
+        return {"ok": False, "error": "original path unknown: path does not match a logged quarantine entry"}
+    q_root = Path(root).resolve() if root is not None else logged_dest.parent
+    try:
+        if resolved_dest == q_root or not resolved_dest.is_relative_to(q_root):
+            return {"ok": False, "error": "entry is outside the quarantine folder"}
+    except ValueError:
+        return {"ok": False, "error": "entry is outside the quarantine folder"}
+    if not resolved_dest.exists() or resolved_dest == q_root:
+        return {"ok": False, "error": f"not found: {dest}"}
+    original = str(record.get("path") or "")
     if not original:
         return {"ok": False, "error": "original path unknown (no matching clean_log.jsonl entry)"}
     target = Path(original)
+    try:
+        resolved_target = target.resolve(strict=False)
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    if not target.is_absolute() or str(target).lower().rstrip("\\").endswith(":") \
+            or target.parent == target:
+        return {"ok": False, "error": f"refusing unsafe original path: {target}"}
+    if is_protected_path(resolved_target):
+        return {"ok": False, "error": f"refusing protected original path: {target}"}
+    try:
+        if resolved_target == q_root or resolved_target.is_relative_to(q_root):
+            return {"ok": False, "error": f"refusing original path inside quarantine: {target}"}
+    except ValueError:
+        pass
     if target.exists() and not overwrite:
         return {"ok": False, "error": f"original path already exists: {target}"}
+    backup: Path | None = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
+            backup = target.with_name(target.name + ".__storagehelper_restore_backup__")
+            n = 2
+            while backup.exists():
+                backup = target.with_name(f"{target.name}.__storagehelper_restore_backup__{n}")
+                n += 1
+            target.rename(backup)
+        try:
+            shutil.move(str(resolved_dest), str(target))
+        except OSError:
+            # Put the overwritten target back before reporting the failure.
+            if backup is not None and backup.exists() and not target.exists():
+                try:
+                    backup.rename(target)
+                except OSError:
+                    pass
+            raise
+        if backup is not None:
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup)
             else:
-                target.unlink()
-        shutil.move(str(dest), str(target))
+                backup.unlink()
     except OSError as e:
         return {"ok": False, "error": str(e)}
-    _log(log_path, {"action": "restored", "path": str(target),
-                    "quarantine_dest": str(dest), "bytes": 0, "undo": ""})
-    return {"ok": True, "restored": str(target), "from": str(dest)}
+    warning = _log(log_path, {"action": "restored", "path": str(target),
+                              "quarantine_dest": str(dest), "bytes": 0, "undo": ""})
+    out = {"ok": True, "restored": str(target), "from": str(dest)}
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 def _entry_size(p: Path) -> int:
@@ -493,9 +601,12 @@ def purge_quarantine(entry: str | Path, log_path: Path | None = None,
             p.unlink()
     except OSError as e:
         return {"ok": False, "error": str(e), "path": str(p), "bytes": 0}
-    _log(Path(log_path or LOG_NAME), {"action": "quarantine_purged", "path": str(p),
-                                      "bytes": size, "undo": ""})
-    return {"ok": True, "path": str(p), "bytes": size, "items": 1}
+    warning = _log(Path(log_path or LOG_NAME), {"action": "quarantine_purged", "path": str(p),
+                                                "bytes": size, "undo": ""})
+    out = {"ok": True, "path": str(p), "bytes": size, "items": 1}
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 def empty_quarantine(root: Path | None = None, log_path: Path | None = None,
@@ -508,14 +619,21 @@ def empty_quarantine(root: Path | None = None, log_path: Path | None = None,
         return {"ok": True, "dry_run": dry_run, "items": len(entries),
                 "bytes": total, "path": str(root)}
     removed = freed = 0
+    failed: list[dict] = []
     for e in entries:
         res = purge_quarantine(e["path"], log_path=log_path, dry_run=False, root=root)
         if res["ok"]:
             removed += 1
             freed += res["bytes"]
-    _log(Path(log_path or LOG_NAME), {"action": "quarantine_emptied", "path": str(root),
-                                      "bytes": freed, "items": removed, "undo": ""})
-    return {"ok": True, "items": removed, "bytes": freed, "path": str(root)}
+        else:
+            failed.append({"path": e["path"], "error": res.get("error", "failed")})
+    warning = _log(Path(log_path or LOG_NAME), {"action": "quarantine_emptied", "path": str(root),
+                                                "bytes": freed, "items": removed, "undo": ""})
+    out = {"ok": not failed, "items": removed, "bytes": freed, "path": str(root),
+           "removed": removed, "failed": failed}
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 def enforce_quarantine_limits(root: Path | None = None, log_path: Path | None = None,
@@ -560,11 +678,14 @@ def enforce_quarantine_limits(root: Path | None = None, log_path: Path | None = 
                 "bytes": sum(e["size"] for e in planned),
                 "kept": len(entries) - len(planned), "policy": policy}
     removed: list[str] = []
+    failed: list[dict] = []
     freed = 0
     for e in planned:
         res = purge_quarantine(e["path"], log_path=log_path, dry_run=False, root=root)
         if res["ok"]:
             removed.append(e["name"])
             freed += res["bytes"]
-    return {"ok": True, "removed": removed, "bytes": freed,
+        else:
+            failed.append({"path": e["path"], "error": res.get("error", "failed")})
+    return {"ok": not failed, "removed": removed, "failed": failed, "bytes": freed,
             "kept": len(entries) - len(removed), "policy": policy}

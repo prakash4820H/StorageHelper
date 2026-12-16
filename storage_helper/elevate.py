@@ -18,6 +18,7 @@ import sys
 import time
 from pathlib import Path
 from .cleaner import LOG_NAME, default_quarantine_root, delete_one
+from .models import is_protected_path
 
 SEE_MASK_NOCLOSEPROCESS = 0x00000040
 WAIT_TIMEOUT = 0x00000102
@@ -122,39 +123,114 @@ def _shell_execute_runas(exe: str, argv: list[str], cwd: str,
     return True, int(code.value), ""
 
 
-def _write_result(job: dict, out: dict) -> None:
-    target = job.get("result")
-    if not target:
-        return
+def _restrict_file(path: Path) -> None:
+    """Best-effort owner-only permissions for job/result files."""
     try:
-        Path(target).write_text(json.dumps(out), encoding="utf-8")
+        os.chmod(path, 0o600)
     except OSError:
         pass
 
 
+def _write_result(job: dict, out: dict, base: Path | None = None) -> None:
+    target = job.get("result") if isinstance(job, dict) else None
+    if not isinstance(target, str) or not target:
+        return
+    try:
+        p = Path(target)
+        if not p.is_absolute():
+            return
+        base = (base or Path(job.get("_job_file", "")).resolve().parent).resolve()
+        rp = p.resolve(strict=False)
+        # Never let a tampered job make the elevated child write elsewhere.
+        if rp.parent != base:
+            return
+        rp.write_text(json.dumps(out), encoding="utf-8")
+        _restrict_file(rp)
+    except OSError:
+        pass
+
+
+def _validate_job(job: dict, base: Path) -> tuple[dict | None, str]:
+    """Strict schema and path checks for a job file written in a user folder."""
+    raw_paths = job.get("paths")
+    if not isinstance(raw_paths, list) or not raw_paths:
+        return None, "invalid job file: paths must be a non-empty list"
+    items: list[dict] = []
+    for item in raw_paths[:MAX_ELEVATED_PATHS]:
+        if not isinstance(item, dict):
+            return None, "invalid job file: each path entry must be an object"
+        raw = item.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            return None, "invalid job file: path must be a non-empty string"
+        p = Path(raw)
+        if not p.is_absolute() or (os.name == "nt" and (len(p.drive) != 2 or not p.is_absolute())):
+            return None, "invalid job file: every path must be absolute"
+        size = item.get("size", 0)
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            return None, "invalid job file: size must be a non-negative integer"
+        items.append({"path": raw, "size": size})
+    parsed: dict = {"paths": items}
+    for key in ("quarantine", "log"):
+        raw = job.get(key)
+        if raw in (None, ""):
+            parsed[key] = None
+            continue
+        if not isinstance(raw, str):
+            return None, f"invalid job file: {key} must be a string"
+        p = Path(raw)
+        if not p.is_absolute() or is_protected_path(p) or p.parent == p:
+            return None, f"invalid job file: unsafe {key} path"
+        parsed[key] = p
+    if parsed["log"] is not None and parsed["log"].suffix.lower() != ".jsonl":
+        return None, "invalid job file: log path must end in .jsonl"
+    result = job.get("result")
+    if result in (None, ""):
+        parsed["result"] = None
+    else:
+        if not isinstance(result, str):
+            return None, "invalid job file: result must be a string"
+        rp = Path(result)
+        try:
+            rr = rp.resolve(strict=False)
+        except OSError:
+            return None, "invalid job file: unsafe result path"
+        if not rp.is_absolute() or rr.parent != base.resolve():
+            return None, "invalid job file: result must be inside the job folder"
+        parsed["result"] = str(rr)
+    return parsed, ""
+
+
 def run_job(job_file: str | Path, token: str = "") -> dict:
     """Child side: delete/quarantine the job's paths, always inside the rails."""
+    jf = Path(job_file)
+    base = jf.resolve().parent
     try:
-        job = json.loads(Path(job_file).read_text(encoding="utf-8"))
+        job = json.loads(jf.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return {"ok": False, "results": [], "error": f"unreadable job file: {_short(exc)}"}
-    if token and job.get("token") != token:
+    if not isinstance(job, dict):
+        return {"ok": False, "results": [], "error": "invalid job file: expected a JSON object"}
+    if not isinstance(token, str) or not token or job.get("token") != token:
         out = {"ok": False, "results": [], "error": "job file did not match the command line"}
-        _write_result(job, out)
+        _write_result(job, out, base)
         return out
-    paths = list(job.get("paths") or [])[:MAX_ELEVATED_PATHS]
-    q = Path(job["quarantine"]) if job.get("quarantine") else None
-    log = Path(job["log"]) if job.get("log") else None
+    parsed, error = _validate_job(job, base)
+    if parsed is None:
+        out = {"ok": False, "results": [], "error": error}
+        _write_result(job, out, base)
+        return out
+    q = parsed["quarantine"]
+    log = parsed["log"]
     results = []
-    for item in paths:
-        results.append(delete_one(item.get("path", ""), quarantine=q, log_path=log,
-                                  size=int(item.get("size") or 0)))
+    for item in parsed["paths"]:
+        results.append(delete_one(item["path"], quarantine=q, log_path=log,
+                                  size=item["size"]))
     ok = [r for r in results if r.get("ok")]
     out = {"ok": bool(results) and len(ok) == len(results),
            "results": results,
            "quarantine": str(q) if q else "",
            "deleted_bytes": sum(int(r.get("bytes") or 0) for r in ok)}
-    _write_result(job, out)
+    _write_result(job, out, base)
     return out
 
 
@@ -199,7 +275,7 @@ def elevated_delete(paths, *, permanent: bool = False, quarantine: Path | None =
     q = None if permanent else (Path(quarantine) if quarantine else default_quarantine_root())
     base = Path(job_dir) if job_dir else default_job_dir()
     try:
-        base.mkdir(parents=True, exist_ok=True)
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
         _prune(base)
     except OSError as exc:
         return {"ok": False, "results": [], "cancelled": False,
@@ -214,37 +290,44 @@ def elevated_delete(paths, *, permanent: bool = False, quarantine: Path | None =
            "result": str(result_file)}
     try:
         job_file.write_text(json.dumps(job), encoding="utf-8")
+        _restrict_file(job_file)
     except OSError as exc:
         return {"ok": False, "results": [], "cancelled": False,
                 "message": f"cannot write the elevation job: {_short(exc)}"}
-    exe, argv = _self_invocation(["elevated-delete", str(job_file), token])
-    launcher = runner or _shell_execute_runas
-    try:
-        launched, code, error = launcher(exe, argv, _self_cwd(), timeout * 1000)
-    except Exception as exc:  # a launch helper must never crash the caller
-        launched, code, error = False, None, _short(exc)
-    if not launched:
-        message = error or "the administrator process did not start"
-        return {"ok": False, "results": [], "cancelled": "cancel" in message.lower(),
-                "message": message}
-    try:
-        out = json.loads(result_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        code_s = "unknown" if code is None else str(code)
-        return {"ok": False, "results": [], "cancelled": False,
-                "message": f"the administrator process finished (code {code_s}) "
-                           "without reporting a result"}
-    out.setdefault("cancelled", False)
-    out.setdefault("results", [])
-    if error:
-        out["message"] = error
-    if out.get("ok") and not error:
+    def _cleanup() -> None:
         for p in (job_file, result_file):
             try:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
-    return out
+    exe, argv = _self_invocation(["elevated-delete", str(job_file), token])
+    launcher = runner or _shell_execute_runas
+    try:
+        try:
+            launched, code, error = launcher(exe, argv, _self_cwd(), timeout * 1000)
+        except Exception as exc:  # a launch helper must never crash the caller
+            launched, code, error = False, None, _short(exc)
+        if not launched:
+            message = error or "the administrator process did not start"
+            return {"ok": False, "results": [], "cancelled": "cancel" in message.lower(),
+                    "message": message}
+        try:
+            raw_result = json.loads(result_file.read_text(encoding="utf-8"))
+            if not isinstance(raw_result, dict):
+                raise ValueError("result is not an object")
+            out = raw_result
+        except (OSError, json.JSONDecodeError, ValueError):
+            code_s = "unknown" if code is None else str(code)
+            return {"ok": False, "results": [], "cancelled": False,
+                    "message": f"the administrator process finished (code {code_s}) "
+                               "without reporting a result"}
+        out.setdefault("cancelled", False)
+        out.setdefault("results", [])
+        if error:
+            out["message"] = error
+        return out
+    finally:
+        _cleanup()
 
 
 def _brief_error(err: str, path: str) -> str:

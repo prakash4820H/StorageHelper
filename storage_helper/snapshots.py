@@ -14,6 +14,7 @@ def save_snapshot(apps, findings, path: Path) -> Path:
         "apps": [{"name": a.name, "drive": a.drive, "size": a.size_bytes,
                   "location": a.install_location} for a in apps],
         "findings": [{"category": f.category, "path": f.path, "size": f.size_bytes,
+                      "allocated": f.allocated_bytes or f.size_bytes,
                       "risk": f.risk.value} for f in findings],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -25,6 +26,10 @@ def load_snapshot(path: Path) -> dict:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"not a StorageHelper snapshot: {path}")
+    for field in ("apps", "findings"):
+        value = data.get(field)
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            raise ValueError(f"not a StorageHelper snapshot: {path} ({field} must be a list of objects)")
     return data
 
 

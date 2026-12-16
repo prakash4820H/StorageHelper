@@ -98,6 +98,23 @@ class RecycleBinCommandTests(unittest.TestCase):
         self.assertTrue(res["E"]["ok"])
         self.assertEqual(res["E"]["message"], "emptied")
 
+    def test_localized_output_uses_language_independent_markers(self):
+        for marker, ok, message in [("SH_EMPTIED", True, "emptied"),
+                                    ("SH_EMPTY", True, "already empty"),
+                                    ("SH_UNKNOWN", False, None),
+                                    ("SH_FAILED", False, None)]:
+            with self.subTest(marker=marker):
+                class R:
+                    returncode = 0
+                    stdout = marker + "\n"
+                    stderr = ""
+                with patch("storage_helper.cleaner.sys.platform", "win32"), \
+                     patch("storage_helper.cleaner.subprocess.run", return_value=R()):
+                    res = empty_recycle_bins(["E"], dry_run=False)
+                self.assertEqual(res["E"]["ok"], ok)
+                if message:
+                    self.assertEqual(res["E"]["message"], message)
+
     def test_a_real_second_call_error_is_reported(self):
         class R:
             returncode = 0
@@ -107,6 +124,38 @@ class RecycleBinCommandTests(unittest.TestCase):
             res = empty_recycle_bins(["E"], dry_run=False)
         self.assertFalse(res["E"]["ok"])
         self.assertIn("Access is denied", res["E"]["message"])
+
+
+class CleanerLogResilienceTests(unittest.TestCase):
+    def test_log_creates_missing_parent_folders(self):
+        with tempfile.TemporaryDirectory() as d:
+            from storage_helper.cleaner import _log
+            log = Path(d) / "new" / "sub" / "l.jsonl"
+            self.assertEqual(_log(log, {"action": "test"}), "")
+            self.assertIn("test", log.read_text(encoding="utf-8"))
+
+    def test_unwritable_log_does_not_lose_a_completed_quarantine(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "junk.tmp"; f.write_bytes(b"data")
+            q = Path(d) / "q"
+            bad_log = Path(d) / "logdir"; bad_log.mkdir()  # a directory, not a file
+            res = clean([Finding("T", str(f), 4, Risk.GREEN, "t")], confirm=True,
+                        quarantine=q, log_path=bad_log)
+            self.assertEqual(len(res["deleted"]), 1)
+            self.assertEqual(res["deleted"][0]["action"], "quarantined")
+            self.assertTrue(any(q.iterdir()))
+            self.assertTrue(res["warnings"])
+            self.assertIn("warning", res["deleted"][0])
+
+    def test_unwritable_log_does_not_crash_after_permanent_delete(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "junk.tmp"; f.write_bytes(b"data")
+            bad_log = Path(d) / "logdir"; bad_log.mkdir()
+            res = clean([Finding("T", str(f), 4, Risk.GREEN, "t")], confirm=True,
+                        permanent=True, log_path=bad_log)
+            self.assertFalse(f.exists())
+            self.assertEqual(res["freed_bytes"], 4)
+            self.assertTrue(res["warnings"])
 
 
 class RestorePointServiceTests(unittest.TestCase):

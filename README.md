@@ -12,10 +12,15 @@ run.bat                                             :: opens the GUI from source
 python -m storage_helper drives                     :: which apps are on which drive (C:/D:/E:…), with usage
 python -m storage_helper scan                       :: apps + junk, grouped by drive, rated 🟢🟡🔴
 python -m storage_helper scan --json report.json    :: full report to JSON
+python -m storage_helper scan --html report.html --csv report.csv :: offline HTML + CSV report
+python -m storage_helper duplicates                 :: full-drive content-checked duplicate groups (read-only)
+python -m storage_helper duplicates --root E:\ --html dups.html :: scan one folder/share and export
+python -m storage_helper duplicates --root \\server\share --root \\wsl.localhost\Ubuntu :: SMB / WSL
+python -m storage_helper report --snapshot snap.json --html report.html --csv report.csv :: report from snapshot
 python -m storage_helper scan --snapshot snap.json  :: save a snapshot for later diffing
 python -m storage_helper scan --snapshot-dir snapshots --keep 12 :: timestamped history + latest weekly.json
 python -m storage_helper diff snap_a.json snap_b.json  :: "what grew since last scan"
-python -m storage_helper biggest --top 50           :: biggest files, WizTree-style (+ --drive E)
+python -m storage_helper biggest --top 50           :: biggest files, WizTree-style (+ --drive E or --path \\server\share)
 python -m storage_helper explain "C:\Windows\WinSxS"  :: "is it safe to delete?" + official safe action
 python -m storage_helper system-cleanup             :: detect Windows.old / WinSxS / hiberfil (dry-run; --yes runs DISM)
 python -m storage_helper clean                      :: dry-run preview by category (nothing touched)
@@ -38,22 +43,25 @@ python -m storage_helper quarantine prune --yes     :: apply the retention cap n
 python -m storage_helper --version
 ```
 
-## GUI (dark theme, tabbed workspace)
+## GUI (warm light theme, tabbed workspace)
 - **Drive header cards** — C:/D:/E: usage with health-colored bars (green <70%, amber 70–90%, red >90%)
 - **Scan tab** — two-row toolbar with an accent primary Scan button, full-text search (`Ctrl+F`, `Esc` clears) and risk/drive filters (the drive filter matches `C:` and `C:\` alike). Click a heading to sort (▲/▼ shown); rows are risk-tinted; only the first 3,000 matches are inserted so a 46k-finding scan stays responsive (the status line says how many are hidden). Double-click or press Enter for the Explain panel, which shows the full path and the safety verdict first
 - **Biggest tab** — biggest files/folders, each annotated with an explanation
+- **Duplicates tab** — full-drive content-checked duplicate groups (size → quick sample → full BLAKE2b). Shows a suggested keeper, extra space, and skips online-only cloud files. Nothing is deleted automatically. Export an offline HTML report from here.
 - **Apps by drive tab** — grouped by drive with strategy badges; select an app and Move/AI act on the selection via a target-drive dropdown (no typing names); move plans open in a dialog with steps, risks, and junction warnings
 - **Diff tab** — pick two snapshots, see what grew/shrank
 - **Quarantine tab** — browse quarantined items, restore one, purge one, or empty the quarantine (purging/emptying is what actually frees space); the tab shows the auto-purge policy
-- **Explain panel** — persistent bottom panel (what it is / is it safe / safe action) instead of popups
+- **Explain panel** — persistent bottom panel (what it is / is it safe / recommended action / what could break / source and checked date) instead of popups
 - **Clean dialog** — scrollable per-category checklist (every category reachable, even on a small screen) + quarantine/permanent toggle; one Recycle Bin row per drive, emptied with Windows' `Clear-RecycleBin`; a restore point is attempted first and its outcome appears in the result summary (no blocking error popups), with a Cancel option when it isn't available. Results report quarantined bytes separately from permanently freed bytes. Items Windows refuses for lack of rights are listed as "needs administrator" (not as skipped), and one prompt offers to retry **just those paths** elevated (one UAC prompt).
 - **Layout that survives small screens** — every table has a vertical scrollbar, the Explain panel and status bar are packed from the bottom up so they can never be pushed off-screen, windows have a minimum size and are centered, and the idle progress bar is hidden. Column widths keep risk, size, category and reason readable at the 1000 px minimum (long paths are shown in full in Explain). Toolbar and status text follow the active tab. `F5` rescans, `Ctrl+F` focuses search, `Esc` clears it, `Enter` opens Explain
 - **Cancel, and a safe thread hand-off** — a Cancel button appears while a scan/biggest-files/biggest-folders read is running and discards its results (read-only work; cleaning and junction moves are never interrupted mid-write). Worker threads hand results to the Tk thread through a queue polled by `after`, never by calling Tk from the thread, so the window stays responsive and no callback is lost. Actions that are already running refuse to start twice
-- **Readable dark palette** — all text/background pairs meet WCAG AA (≥4.5:1), risk rows use subtle tints instead of neon fills, and the palette is covered by tests. Windows shows crisp text on scaled displays (per-monitor DPI awareness)
+- **Warm light palette (Linger-inspired)** — off-white canvas, white bordered cards, pale sage toolbars, near-black primary buttons. All text/background pairs meet WCAG AA (≥4.5:1), risk rows use subtle tints, and the palette is covered by tests. Windows shows crisp text on scaled displays (per-monitor DPI awareness)
 
 ## How it works
 
 ### Scanner (read-only, deletes nothing)
+- **Cloud-safe:** detects online-only OneDrive/cloud placeholders from Windows file attributes and never opens, hashes, or cleans them. This prevents a scan from downloading cloud files and filling the disk.
+- **Size on disk:** records allocated bytes for sparse/compressed files (via Windows `GetCompressedFileSizeW`) beside logical size.
 - Inventories installed apps from the Windows registry + Program Files **on every drive** — including Steam/Epic libraries and installer-managed apps placed directly in a drive root (e.g. `D:\LM Studio`), grouped by drive letter with per-drive usage. A drive-root folder counts as an app **only** when an installer left its own uninstaller there (`unins*.exe` / `Uninstall ….exe`) and the folder is not a project/source tree; a folder that merely contains an `.exe` (portable tool, repo, data) is user data, is never listed as an app and is never offered a junction move
 - Finds junk: temp files, app caches, leftover installers, duplicate files in Downloads verified by streaming content hash (BLAKE2b, files ≥64 KB), large files, orphaned app data (leftovers from uninstalled apps), and Recycle Bins **on every drive** (not just C:, which is Storage Sense's blind spot) — each bin is reported as one aggregated row with its item count
 - Rates every finding: 🟢 safe to delete · 🟡 review first · 🔴 never touch — with a reason for each
@@ -83,15 +91,25 @@ Apps have registry entries, services, and hardcoded paths — blindly copying a 
 5. **Manual** — a drive-root folder that looks like a source tree/repo (`.git`, `package.json`, `pyproject.toml`, `.sln`, …) is never offered a junction, and a drive-root folder without an installer-written uninstaller is not treated as an app at all, so code checkouts and portable tool folders stop appearing as movable apps.
 6. **Hard-blocked** — Windows, drivers, antivirus/security, Office, and licensed engineering software (SolidWorks, AutoCAD, ANSYS, MATLAB, Altium, Creo, Inventor, Revit, LabVIEW, CATIA, Abaqus…). Reinstall only.
 
+### Duplicates + reports
+- `duplicates` (and the GUI Duplicates tab) scans all drives or `--root` paths (including SMB shares and `\\wsl.localhost`). It groups by size, checks a quick sample, then streams a full BLAKE2b hash. Hardlinks are counted once; cloud placeholders are skipped; the suggested keeper is only a hint and nothing is deleted automatically.
+- `scan --html report.html --csv report.csv`, `duplicates --html ... --csv ...`, and `report --snapshot snap.json --html ... --csv ...` write offline reports. The HTML file has inline styles only and needs no network or extra package.
+- `biggest --path <folder-or-UNC>` scans a chosen folder, network share, or WSL path.
+
 ### Scan snapshots + diff
 `scan --snapshot` saves one snapshot; `scan --snapshot-dir snapshots --keep 12` writes `snapshot-YYYYmmdd-HHmmss.json`, keeps the newest 12, and refreshes `snapshots\weekly.json` as the latest copy. `diff old new` answers *"what grew since last week"* grouped by top folder and junk category — the WizTree CSV-export hack, built in. The scheduled task now uses the timestamped form, so weekly history is kept instead of one file being overwritten.
 
 ### Optional local AI (Phase 4, off by default)
-Works with your local Ollama models (`qwen3.5:4b-q4_K_M` by default, `--model` to override; you also have `qwen3.5:9b`, `2b`, `nemotron-3-nano:4b` installed). The model is **advisory only**:
+Works with your local Ollama models: it uses `qwen3.5:4b-q4_K_M` when installed, otherwise picks any installed chat model automatically (`--model` overrides). If no usable model is installed, it fails with the list of installed models and an `ollama pull` hint. The model is **advisory only**:
 - It reads a **bounded manifest of one app** (~1.5k tokens: counts, top folders/exes, targeted hardcoded-path grep hits in small config files — never file contents or every file)
 - It replies with strict JSON `{strategy, steps, risks, verify_steps, confidence}`; invalid replies are retried up to 3 times, then it falls back to the rule-based plan
 - **Code enforces safety after the model replies:** blocklist/protected-path checks run on the plan, execution only happens through the tested launcher/junction/reinstall functions, and `--yes` is still required. The model never gets shell access.
 - All AI I/O is logged to `ai_log.jsonl`. If Ollama isn't running, everything falls back gracefully.
+
+## Free signing, privacy and distribution
+- See `SIGNING.md` for a free open-source signing path (SignPath Foundation) and winget steps. No paid certificate is required.
+- See `PRIVACY.md` for the short privacy promise.
+- Run `scripts\write_checksums.ps1` after a build to write `dist\SHA256SUMS.txt` for release files.
 
 ## Trust positioning (the anti-CCleaner promise)
 - **No registry cleaner, ever** — Reddit consensus is they're harmful; we only *read* uninstall keys
@@ -109,12 +127,15 @@ storage_helper/
   mover.py      store/launcher/reinstall/junction strategies, launch-verify + rollback, junction removal
   knowledge.py  explain-this-folder table + official safe actions (DISM/cleanmgr/powercfg)
   snapshots.py  scan snapshots + "what grew" diff
+  filesystem.py cloud-placeholder detection + size-on-disk helpers
+  duplicates.py full-drive duplicate groups with keeper suggestion
+  reports.py    offline HTML and CSV reports
   ai.py         optional Ollama planner (advisory only, bounded manifest, validated plans)
   __main__.py   CLI (drives / biggest / explain / system-cleanup / diff / scan / clean / quarantine / move)
   gui.py        Tkinter GUI: tabbed dark UI (scan/biggest/apps/diff/quarantine, explain panel, clean/move dialogs)
   launcher.py   exe entry point (GUI with no args, CLI with args)
 pyproject.toml  version, console entry point (storage-helper), ruff config
-tests/          unittest suite (225 tests, incl. GUI smoke, CLI, content-hash, elevation and real-junction tests)
+tests/          unittest suite (250+ tests, incl. GUI smoke, CLI, content-hash, elevation and real-junction tests)
 run.bat         GUI launcher
 ```
 
@@ -162,7 +183,7 @@ python -m unittest discover -s tests -v
 - Cyberpunk 2077 (62.2 GB) already on D: via Steam — no move needed
 
 ### Test coverage
-225 unittest tests across scanner content-hash duplicate detection, drive-root app classification, quarantine honesty/purge/retention/GUI wiring, driven GUI walkthrough (every tab/control/dialog/cancel path), GUI layout/contrast/sort/filter/scroll-cap checks, junction-move preflight/cancel/byte-verification/real-rollback/launcher-selection, Windows.old real-path detection/guidance, per-item administrator retry (including locked-file and read-only handling), cleaner safety rails/quarantine round-trips, CLI Recycle-Bin routing, mover blocklist/fallback/rollback + a real junction create-and-remove test, AI manifest/validation/loop-cap, snapshots/history pruning, hardlink accounting, parallel biggest + truncation stats, launcher detection, and GUI smoke (sortable headings, system-cleanup routing). Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs ruff, the suite, `compileall`, builds the exe from the spec and smoke-tests it on Windows.
+250+ unittest tests across scanner content-hash duplicate detection, drive-root app classification, quarantine honesty/purge/retention/GUI wiring, driven GUI walkthrough (every tab/control/dialog/cancel path), GUI layout/contrast/sort/filter/scroll-cap checks, junction-move preflight/cancel/byte-verification/real-rollback/launcher-selection, Windows.old real-path detection/guidance, per-item administrator retry (including locked-file and read-only handling), cleaner safety rails/quarantine round-trips, CLI Recycle-Bin routing, mover blocklist/fallback/rollback + a real junction create-and-remove test, AI manifest/validation/loop-cap, snapshots/history pruning, hardlink accounting, parallel biggest + truncation stats, launcher detection, and GUI smoke (sortable headings, system-cleanup routing). Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs ruff, the suite, `compileall`, builds the exe from the spec and smoke-tests it on Windows.
 
 ### What was deliberately NOT built
 - No registry cleaner (harmful — Reddit consensus, Microsoft guidance)
@@ -174,7 +195,7 @@ python -m unittest discover -s tests -v
 - **Not WizTree-fast.** WizTree reads the NTFS `$MFT` directly in one sequential pass (admin, NTFS-only, C-level parser). We walk directories with Python (`os.scandir` + per-file `stat`), so we're seconds-to-a-minute on big drives, not milliseconds. The trade-off is portability and safety — no low-level disk parsing, no admin needed to scan.
 - Last-used dates aren't available from the registry, so "unused app" detection is heuristic (orphaned data = strong signal, but always review 🟡 items).
 - Installed-app sizes from the registry's `EstimatedSize` are approximate; folder-scanned apps are measured exactly (hardlink-aware).
-- Duplicate detection covers Downloads only, ignores files under 64 KB, and reports extra copies without a keep-one UI (a broader content duplicate finder is Phase 2).
+- The junk scan's duplicate detection covers Downloads only and ignores files under 64 KB. The separate `duplicates` command and Duplicates tab cover all drives (or chosen paths), skip cloud placeholders, and show a suggested keeper.
 - No treemap and no MFT-level scanning yet; `biggest` caps at 100,000 files per root and now says when it hit the cap instead of silently truncating.
 - Junction moves can't fix apps that hardcode paths in databases/configs — that's why launcher/reinstall moves are preferred and rollback exists. Launch verification starts the real exe and waits 3 s; a launcher that forks and exits non-zero can still be misjudged, so the rollback result is reported honestly.
 - Some folders need admin rights; run as Administrator for a complete scan and for DISM/restore-point actions.

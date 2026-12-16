@@ -4,6 +4,7 @@ import hashlib
 import os
 import sys
 from pathlib import Path
+from .filesystem import allocated_size, file_attributes, is_cloud_placeholder, needs_allocated_lookup
 from .models import (Finding, InstalledApp, Risk, is_protected_path, is_store_path,
                      looks_like_project)
 
@@ -30,6 +31,8 @@ def dir_size_detailed(path: Path, limit_files: int = 20000) -> tuple[int, int, i
         except OSError:
             continue
         for e in entries:
+            if count >= limit_files:
+                break
             try:
                 if e.is_dir(follow_symlinks=False):
                     stack.append(Path(e.path))
@@ -286,8 +289,18 @@ def _scan_dir(path: Path, category: str, risk: Risk, reason: str,
     for root, _dirs, files in os.walk(path, onerror=lambda e: None):
         for f in files:
             p = Path(root) / f
-            findings.append(Finding(category, str(p), _safe_size(p), risk, reason,
-                                    rel_path=str(p.relative_to(path)) if p.is_relative_to(path) else ""))
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            attrs = getattr(st, "st_file_attributes", 0)
+            if is_cloud_placeholder(p, attrs):
+                continue  # never list an online-only cloud file for cleaning
+            size = st.st_size
+            alloc = allocated_size(p, size) if needs_allocated_lookup(p, attrs) else size
+            findings.append(Finding(category, str(p), size, risk, reason,
+                                    rel_path=str(p.relative_to(path)) if p.is_relative_to(path) else "",
+                                    allocated_bytes=alloc if alloc != size else 0))
 
 
 def scan_junk(user_temp: Path | None = None, win_temp: Path | None = None,
@@ -302,7 +315,9 @@ def scan_junk(user_temp: Path | None = None, win_temp: Path | None = None,
     """
     if sys.platform.startswith("win"):
         user_temp = user_temp or Path(os.environ.get("TEMP", r"C:\Windows\Temp"))
-        win_temp = win_temp or Path(r"C:\Windows\Temp")
+        if win_temp is None:
+            from .knowledge import system_windows_dir
+            win_temp = system_windows_dir() / "Temp"
         home = Path.home()
         # %TEMP% is scanned as user_temp above — scanning it again here would
         # double-count the same files under two categories.
@@ -332,13 +347,19 @@ def scan_junk(user_temp: Path | None = None, win_temp: Path | None = None,
         for p in sorted(downloads.rglob("*")):
             if not p.is_file():
                 continue
+            attrs = file_attributes(p)
+            if is_cloud_placeholder(p, attrs):
+                continue  # never open, hash, or offer to delete an online-only file
             size = _safe_size(p)
+            alloc = allocated_size(p, size) if needs_allocated_lookup(p, attrs) else size
             if p.suffix.lower() in INSTALLER_EXTS:
                 findings.append(Finding("Leftover installers", str(p), size, Risk.YELLOW,
-                                        "Installer already downloaded; reinstall from the web if needed."))
+                                        "Installer already downloaded; reinstall from the web if needed.",
+                                        allocated_bytes=alloc if alloc != size else 0))
             elif size >= min_large_mb * 1024 * 1024:
                 findings.append(Finding("Large files", str(p), size, Risk.YELLOW,
-                                        f"Large file ({size/(1024*1024):.0f} MB) in Downloads."))
+                                        f"Large file ({size/(1024*1024):.0f} MB) in Downloads.",
+                                        allocated_bytes=alloc if alloc != size else 0))
             if size and size >= min_dupe_bytes:
                 by_size.setdefault(size, []).append(p)
         findings.extend(_duplicate_findings(by_size))
@@ -378,8 +399,10 @@ def _duplicate_findings(by_size: dict[int, list[Path]]) -> list[Finding]:
     for size, paths in sorted(by_size.items()):
         if len(paths) < 2:
             continue
+        safe_paths = [p for p in paths
+                      if not is_cloud_placeholder(p, file_attributes(p))]
         quick: dict[str, list[Path]] = {}
-        for p in paths:
+        for p in safe_paths:
             digest = _quick_digest(p, size)
             if digest:
                 quick.setdefault(digest, []).append(p)
@@ -393,8 +416,11 @@ def _duplicate_findings(by_size: dict[int, list[Path]]) -> list[Finding]:
                     full.setdefault(digest, []).append(p)
             for group in full.values():
                 for extra in group[1:]:
+                    attrs = file_attributes(extra)
+                    alloc = allocated_size(extra, size) if needs_allocated_lookup(extra, attrs) else size
                     out.append(Finding("Duplicate files", str(extra), size, Risk.YELLOW,
-                                       f"Identical content (BLAKE2b) to {group[0]}."))
+                                       f"Identical content (BLAKE2b) to {group[0]}.",
+                                       allocated_bytes=alloc if alloc != size else 0))
     return out
 
 
@@ -402,15 +428,17 @@ def scan_orphans(appdata: Path | None = None, programdata: Path | None = None,
                  installed_names: set[str] | None = None) -> list[Finding]:
     """Folders in AppData/ProgramData whose name matches no installed app -> possible leftovers."""
     if sys.platform.startswith("win"):
-        appdata = appdata or Path(os.environ.get("LOCALAPPDATA", ""))
-        programdata = programdata or Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+        if appdata is None:
+            local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+            appdata = Path(local_appdata) if local_appdata else None
+        programdata = programdata or Path(os.environ.get("ProgramData") or r"C:\ProgramData")
     else:
         appdata = appdata or Path.home() / "AppData/Local"
         programdata = programdata or Path("/nonexistent-programdata")
     installed_names = installed_names or set()
     findings: list[Finding] = []
     for base in (appdata, programdata):
-        if not base.exists():
+        if base is None or not base.exists():
             continue
         for child in sorted(base.iterdir()):
             if not child.is_dir():
@@ -437,8 +465,10 @@ def _biggest_in_root(root: Path, top: int, max_files: int
     heap: list[tuple[int, str]] = []
     count = 0
     truncated = False
+    root_key = os.path.normcase(os.path.abspath(root))
     for dirpath, dirs, files in os.walk(root, onerror=lambda e: None):
-        dirs[:] = [d for d in dirs if d.lower() not in SKIP_WALK_DIRS]
+        if os.path.normcase(os.path.abspath(dirpath)) == root_key:
+            dirs[:] = [d for d in dirs if d.lower() not in SKIP_WALK_DIRS]
         for f in files:
             count += 1
             if count > max_files:

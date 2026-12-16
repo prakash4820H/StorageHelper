@@ -1,4 +1,4 @@
-import sys, unittest
+import sys, tempfile, time, unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -21,7 +21,7 @@ class GuiSmokeTests(unittest.TestCase):
 
     def test_tabs_and_cards_exist(self):
         tabs = [self.app.nb.tab(i, "text") for i in self.app.nb.tabs()]
-        self.assertEqual(tabs, ["Scan results", "Biggest", "Apps by drive", "Diff", "Quarantine"])
+        self.assertEqual(tabs, ["Scan results", "Biggest", "Duplicates", "Apps by drive", "Diff", "Quarantine"])
         self.assertTrue(len(self.app.drive_cards) >= 1)
 
     def test_scan_tree_columns(self):
@@ -129,6 +129,45 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertIn("in use by another program", text)
         self.assertNotIn("WinError 32", text)
 
+    def test_guarded_worker_failure_shows_error_and_clears_job(self):
+        token = self.app._begin_job()
+        on_success = Mock()
+        with patch("storage_helper.gui.messagebox.showerror") as error:
+            done = self.app._guarded_done(
+                token, "Test step", {"ok": False, "value": None, "error": "boom"},
+                on_success, None)
+        self.assertFalse(done)
+        self.assertIsNone(self.app._job)
+        on_success.assert_not_called()
+        error.assert_called_once()
+        self.assertIn("boom", error.call_args.args[1])
+        self.assertEqual(self.app.status.cget("text"), "Ready.")
+
+    def test_show_diff_reports_invalid_and_missing_snapshots(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d) / "bad.json"
+            bad.write_text("[]", encoding="utf-8")
+            missing = Path(d) / "missing.json"
+            for pair in [(bad, bad), (missing, bad)]:
+                with self.subTest(pair=pair), \
+                     patch("storage_helper.gui.filedialog.askopenfilename",
+                           side_effect=[str(pair[0]), str(pair[1])]), \
+                     patch("storage_helper.gui.messagebox.showerror") as error:
+                    self.app.show_diff()
+                error.assert_called_once()
+                self.assertIn("Diff failed", self.app.status.cget("text"))
+
+    def test_clean_done_does_not_refresh_while_another_job_is_active(self):
+        self.app._job = object()
+        self.app.refresh_quarantine = Mock()
+        self.app.scan = Mock()
+        res = {"deleted": [], "skipped": [], "bytes": 0, "quarantined_bytes": 0,
+               "freed_bytes": 0, "quarantine": "", "permanent": False}
+        with patch("storage_helper.gui.messagebox.showinfo"):
+            self.app._clean_done(None, None, [], res, {}, True)
+        self.app.scan.assert_not_called()
+        self.assertIn("background step", self.app.status.cget("text"))
+
     def test_cleanup_detection_failure_is_shown(self):
         with patch("storage_helper.gui.messagebox.showerror") as err:
             self.app._cleanup_failed("access denied")
@@ -227,6 +266,11 @@ class GuiSmokeTests(unittest.TestCase):
              patch("storage_helper.gui.purge_quarantine",
                    return_value={"ok": True, "bytes": 42}) as purge:
             self.app.purge_selected_quarantine()
+            end = time.time() + 3
+            while time.time() < end and self.app._job is not None:
+                self.app.update()
+                time.sleep(0.01)
+            self.app.update()
         purge.assert_called_once_with(r"C:\q\a.tmp", dry_run=False)
         self.assertIn("freed 42 B", info.call_args.args[1])
 

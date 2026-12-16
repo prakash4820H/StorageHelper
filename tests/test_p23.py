@@ -1,4 +1,4 @@
-import sys, tempfile, unittest
+import json, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from storage_helper.models import Finding, InstalledApp, Risk
@@ -22,6 +22,22 @@ class SnapshotTests(unittest.TestCase):
             diff = diff_snapshots(old, new)
             self.assertTrue(any(r["name"].endswith("Games") and r["delta"] == 400 for r in diff["grew"]))
             self.assertTrue(any(r["name"] == "App caches" for r in diff["categories_grew"]))
+
+    def test_load_snapshot_rejects_invalid_shape(self):
+        bad = [[], None, {}, {"apps": []},
+               {"apps": {}, "findings": []},
+               {"apps": ["x"], "findings": []},
+               {"apps": [], "findings": [1]}]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.json"
+            for data in bad:
+                with self.subTest(data=data):
+                    p.write_text(json.dumps(data), encoding="utf-8")
+                    with self.assertRaises(ValueError) as cm:
+                        load_snapshot(p)
+                    self.assertIn("not a StorageHelper snapshot", str(cm.exception))
+            p.write_text(json.dumps({"apps": [], "findings": []}), encoding="utf-8")
+            self.assertEqual(load_snapshot(p), {"apps": [], "findings": []})
 
     def test_diff_shrank(self):
         with tempfile.TemporaryDirectory() as d:

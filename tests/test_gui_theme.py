@@ -1,12 +1,12 @@
-"""Dark-theme contrast and formatting checks for the GUI."""
+"""Light-theme contrast and formatting checks for the GUI."""
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from storage_helper.gui import (ACCENT, BG, FG, FIELD, MUTED, PANEL, PANEL_2, RISK_COLORS,
-                                RISK_TEXT, SELECTED, _fmt_time)
+from storage_helper.gui import (ACCENT, BG, FG, FIELD, MUTED, PANEL, PANEL_2, PRIMARY_FG,
+                                RISK_COLORS, RISK_TEXT, SECONDARY, SELECTED, WARN_TEXT, _fmt_time)
 
 
 def _luminance(hex_color: str) -> float:
@@ -29,9 +29,10 @@ class ThemeContrastTests(unittest.TestCase):
             "muted on panel": (MUTED, PANEL),
             "muted on toolbar": (MUTED, PANEL_2),
             "table text": (FG, FIELD),
-            "button text": (FG, "#22304a"),
-            "accent button": ("#05202e", ACCENT),
-            "selected row": ("#ffffff", SELECTED),
+            "button text": (FG, SECONDARY),
+            "accent button": (PRIMARY_FG, ACCENT),
+            "selected row": (FG, SELECTED),
+            "warning text": (WARN_TEXT, BG),
         }
         for name, (fg, bg) in pairs.items():
             with self.subTest(name=name):

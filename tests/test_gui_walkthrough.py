@@ -193,7 +193,7 @@ class WalkthroughTests(unittest.TestCase):
         called = []
         with patch("storage_helper.gui.full_scan", side_effect=lambda: (called.append(1) or ([], []))):
             self.app.event_generate("<F5>")
-            self.assertTrue(pump(self.app, until=lambda: bool(called)))
+            self.assertTrue(pump(self.app, until=lambda: bool(called) and self.app._job is None))
         self.app.search.insert(0, "temp")
         self.app.search.focus_force()
         self.app.update()
@@ -226,6 +226,7 @@ class WalkthroughTests(unittest.TestCase):
         self.app.tree.selection_set(winsxs)
         self.app.explain_selected()
         self.assertEqual(str(self.app.safe_btn.cget("state")), "normal")
+        self.app.scan = Mock()
         with patch("storage_helper.gui.messagebox.askyesno", return_value=True), \
              patch("storage_helper.gui.messagebox.showinfo") as info, \
              patch("storage_helper.gui.run_safe_action", return_value={"ok": True}) as run:
@@ -233,6 +234,7 @@ class WalkthroughTests(unittest.TestCase):
             self.assertTrue(pump(self.app, until=lambda: run.called))
             self.assertTrue(pump(self.app, until=lambda: info.called))
         self.assertEqual(run.call_args.kwargs["dry_run"], False)
+        self.app.scan.assert_called_once()
 
     # ---------- clean dialog ----------
     def _open_clean_dialog(self):
@@ -400,6 +402,7 @@ class WalkthroughTests(unittest.TestCase):
             self.assertTrue(pump(self.app, until=lambda: info.called))
         with patch("tkinter.simpledialog.askstring", return_value=r"C:\j"), \
              patch("storage_helper.gui.remove_junction", return_value={"ok": True}) as rm, \
+             patch("storage_helper.gui.messagebox.askyesno", return_value=True), \
              patch("storage_helper.gui.messagebox.showinfo"):
             button(self.app.apps_tab, "Remove junction…").invoke()
             self.app.update()
@@ -409,7 +412,7 @@ class WalkthroughTests(unittest.TestCase):
     def test_diff_shows_grew_and_shrank(self):
         with patch("storage_helper.gui.filedialog.askopenfilename",
                    side_effect=["a.json", "b.json"]), \
-             patch("storage_helper.gui.load_snapshot", return_value={}), \
+             patch("storage_helper.gui.load_snapshot", return_value={"apps": [], "findings": []}), \
              patch("storage_helper.gui.diff_snapshots",
                    return_value={"grew": [{"delta": 10, "name": "x"}],
                                  "shrank": [{"delta": -5, "name": "y"}]}):
@@ -432,11 +435,13 @@ class WalkthroughTests(unittest.TestCase):
             button(self.app.quarantine_tab, "Refresh").invoke()
         self.app.update()
         self.assertEqual(len(self.app.q_tree.get_children()), 1)
+        self.app.refresh_quarantine = Mock()
         self.app.q_tree.selection_set(self.app.q_tree.get_children()[0])
         with patch("storage_helper.gui.messagebox.askyesno", return_value=True), \
              patch("storage_helper.gui.messagebox.showinfo"), \
              patch("storage_helper.gui.restore_quarantine", return_value={"ok": True}) as restore:
             button(self.app.quarantine_tab, "Restore selected").invoke()
+            self.assertTrue(pump(self.app, until=lambda: self.app._job is None))
         restore.assert_called_once_with(entry["path"])
 
         self.app.q_tree.selection_set(self.app.q_tree.get_children()[0])
@@ -445,6 +450,7 @@ class WalkthroughTests(unittest.TestCase):
              patch("storage_helper.gui.purge_quarantine",
                    return_value={"ok": True, "bytes": 1}) as purge:
             button(self.app.quarantine_tab, "Purge selected…").invoke()
+            self.assertTrue(pump(self.app, until=lambda: self.app._job is None))
         self.assertEqual(purge.call_args.kwargs["dry_run"], False)
 
         preview = {"ok": True, "dry_run": True, "items": 1, "bytes": 1, "path": "q"}
@@ -454,7 +460,8 @@ class WalkthroughTests(unittest.TestCase):
              patch("storage_helper.gui.messagebox.askyesno", return_value=True), \
              patch("storage_helper.gui.messagebox.showinfo") as info:
             button(self.app.quarantine_tab, "Empty quarantine…").invoke()
-            self.app.update()
+            self.assertTrue(pump(self.app, until=lambda: info.called))
+            self.assertTrue(pump(self.app, until=lambda: self.app._job is None))
         self.assertIn("Removed 1 items", info.call_args.args[1])
         self.assertEqual([c.kwargs.get("dry_run", c.args[0] if c.args else True)
                           for c in empty.call_args_list], [True, False])

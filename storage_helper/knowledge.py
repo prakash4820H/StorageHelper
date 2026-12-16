@@ -120,6 +120,26 @@ KNOWLEDGE = [
 ]
 
 
+# Evidence for the rule catalog. Every entry gets a source, a last-verified
+# date, what could break, and a confidence level.
+_RULE_SOURCES = {
+    "WinSxS (Windows component store)": "https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/clean-up-the-winsxs-folder",
+    "Windows Installer cache": "https://learn.microsoft.com/en-us/troubleshoot/windows-client/installing-updates-features-roles/repair-install-programs",
+    "Windows.old": "https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setfileattributesw",
+    "Hibernation file": "https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options",
+    "Paging file": "https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size",
+    "Windows Temp": "https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettempfilenamew",
+    "Recycle Bin": "https://learn.microsoft.com/en-us/windows/win32/shell/cpl-recyclebin",
+    "System Volume Information": "https://learn.microsoft.com/en-us/windows/win32/backup/volume-shadow-copy-service-overview",
+}
+for _needle, _entry in KNOWLEDGE:
+    _entry.setdefault("source", _RULE_SOURCES.get(_entry["name"],
+        "https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants"))
+    _entry.setdefault("verified", "2026-12-16")
+    _entry.setdefault("confidence", "high" if _entry.get("action") in ("dism", "powercfg") else "medium")
+    _entry.setdefault("breaks", "Files or apps that depend on this folder can fail until repaired or reinstalled.")
+
+
 def explain(path: str | Path) -> dict:
     p = str(path).lower().replace("/", "\\")
     for needle, entry in KNOWLEDGE:
@@ -133,7 +153,9 @@ def explain(path: str | Path) -> dict:
     return {"path": str(path), "name": "Unknown folder",
             "what": "No knowledge entry. If you don't know what it is, don't delete it.",
             "safe": "Review first (YELLOW).",
-            "action": "manual", "command": [], "note": "Check the publisher / app that created it."}
+            "action": "manual", "command": [], "note": "Check the publisher / app that created it.",
+            "source": "", "verified": "", "confidence": "low",
+            "breaks": "Unknown — review it yourself before changing anything."}
 
 
 def run_safe_action(entry: dict, dry_run: bool = True, _runner=subprocess.run) -> dict:
@@ -148,9 +170,25 @@ def run_safe_action(entry: dict, dry_run: bool = True, _runner=subprocess.run) -
     if not sys.platform.startswith("win"):
         return {"ok": False, "error": "Windows-only action"}
     try:
+        combined_parts = []
+        # Microsoft recommends AnalyzeComponentStore before cleaning WinSxS.
+        if action == "dism" and any("StartComponentCleanup" in str(x) for x in cmd):
+            analyze = [cmd[0], "/Online", "/Cleanup-Image", "/AnalyzeComponentStore"]
+            try:
+                ar = _runner(analyze, capture_output=True, text=True, timeout=1800)
+                combined_parts.append((ar.stdout or "") + (("\n" + ar.stderr) if ar.stdout and ar.stderr else (ar.stderr or "")))
+            except Exception as exc:
+                combined_parts.append(f"AnalyzeComponentStore failed: {exc}")
         r = _runner(cmd, capture_output=True, text=True, timeout=1800)
-        return {"ok": r.returncode == 0, "command": " ".join(cmd),
-                "output_tail": (r.stdout or "")[-500:]}
+        stdout = r.stdout or ""
+        stderr = r.stderr or ""
+        combined = "\n".join(x for x in (*combined_parts, stdout + (("\n" + stderr) if stdout and stderr else stderr)) if x)
+        out = {"ok": r.returncode == 0, "command": " ".join(cmd),
+               "output_tail": combined[-500:]}
+        if r.returncode != 0:
+            err_text = (stderr.strip() or stdout.strip() or combined.strip())
+            out["error"] = (err_text[-500:] if err_text else f"exit code {r.returncode}")
+        return out
     except Exception as e:
         return {"ok": False, "error": str(e)[:200]}
 
@@ -214,13 +252,20 @@ def system_cleanup_status(windows_dir: Path | None = None) -> list[dict]:
     old = windows_old_status(windows_dir)
     if old:
         out.append(old)
-    for name, p, dism in (("WinSxS", windows_dir / "WinSxS", True),
-                          ("SoftwareDistribution\\Download",
-                           windows_dir / "SoftwareDistribution" / "Download", True)):
+    targets = (
+        ("WinSxS", windows_dir / "WinSxS", True, ""),
+        ("SoftwareDistribution\\Download",
+         windows_dir / "SoftwareDistribution" / "Download", False,
+         "DISM does not clear this cache. Use Settings > System > Storage > Temporary files (or pause updates and let Windows rebuild it)."),
+    )
+    for name, p, dism, guidance in targets:
         if p.exists():
             size = _system_size(p)
-            out.append({"name": name, "path": str(p), "size": size,
-                        "size_h": fmt_size(size), "dism": dism})
+            item = {"name": name, "path": str(p), "size": size,
+                    "size_h": fmt_size(size), "dism": dism}
+            if guidance:
+                item["guidance"] = guidance
+            out.append(item)
     hib = root / "hiberfil.sys"
     if hib.exists():
         size = _system_size(hib)

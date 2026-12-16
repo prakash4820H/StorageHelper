@@ -203,17 +203,21 @@ class ElevatedDeleteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "a.tmp"; f.write_bytes(b"x")
             jobs = Path(d) / "jobs"
-            res = elevated_delete([str(f)], permanent=True, runner=_runner, job_dir=jobs)
+            res = elevated_delete([str(f)], permanent=True, runner=_runner, job_dir=jobs,
+                                  log_path=Path(d) / "l.jsonl")
             self.assertTrue(res["ok"], res)
             self.assertEqual(list(jobs.iterdir()), [])
 
 
 class ChildRailsTests(unittest.TestCase):
-    def _job(self, d, paths, token=""):
+    def _job(self, d, paths, token="tok", extra=None):
         job = Path(d) / "job.json"
-        job.write_text(json.dumps({"token": token, "paths": paths,
-                                   "log": str(Path(d) / "l.jsonl"),
-                                   "result": str(Path(d) / "r.json")}), encoding="utf-8")
+        payload = {"token": token, "paths": paths,
+                   "log": str(Path(d) / "l.jsonl"),
+                   "result": str(Path(d) / "r.json")}
+        if extra:
+            payload.update(extra)
+        job.write_text(json.dumps(payload), encoding="utf-8")
         return job
 
     def test_token_mismatch_runs_nothing(self):
@@ -225,17 +229,26 @@ class ChildRailsTests(unittest.TestCase):
             self.assertIn("did not match", res["error"])
             self.assertTrue(f.exists())
 
+    def test_empty_token_is_rejected_even_when_job_has_empty_token(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.tmp"; f.write_bytes(b"x")
+            job = self._job(d, [{"path": str(f)}], token="")
+            for token in ("", None):
+                res = run_job(job, token)
+                self.assertFalse(res["ok"])
+                self.assertTrue(f.exists())
+
     def test_protected_path_is_refused_in_the_child_too(self):
         with tempfile.TemporaryDirectory() as d:
             job = self._job(d, [{"path": r"C:\Windows\System32\kernel32.dll"}])
-            res = run_job(job)
+            res = run_job(job, "tok")
             self.assertFalse(res["ok"])
             self.assertEqual(res["results"][0]["why"], "protected path")
 
     def test_drive_root_is_refused_in_the_child_too(self):
         with tempfile.TemporaryDirectory() as d:
             job = self._job(d, [{"path": "C:\\"}])
-            res = run_job(job)
+            res = run_job(job, "tok")
             self.assertFalse(res["ok"])
             self.assertEqual(res["results"][0]["why"], "drive root")
 
@@ -243,6 +256,29 @@ class ChildRailsTests(unittest.TestCase):
         res = run_job(Path(tempfile.gettempdir()) / "does-not-exist-storagehelper.json")
         self.assertFalse(res["ok"])
         self.assertIn("unreadable job file", res["error"])
+
+    def test_non_dict_item_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            job = self._job(d, ["C:\\some-file.txt"])
+            res = run_job(job, "tok")
+            self.assertFalse(res["ok"])
+            self.assertIn("must be an object", res["error"])
+
+    def test_result_path_outside_job_folder_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            job = self._job(d, [{"path": str(Path(d) / "a.tmp")}],
+                            extra={"result": str(Path(d).parent / "outside.json")})
+            res = run_job(job, "tok")
+            self.assertFalse(res["ok"])
+            self.assertIn("inside the job folder", res["error"])
+
+    def test_relative_log_path_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            job = self._job(d, [{"path": str(Path(d) / "a.tmp")}],
+                            extra={"log": "relative.jsonl"})
+            res = run_job(job, "tok")
+            self.assertFalse(res["ok"])
+            self.assertIn("unsafe log path", res["error"])
 
 
 class ElevatedSummaryTests(unittest.TestCase):
@@ -314,6 +350,25 @@ class CliElevateTests(unittest.TestCase):
             self.assertEqual(len(paths), 1)
             self.assertEqual(paths[0]["size"], 1)
             self.assertIn("Removed 1 item", out.getvalue())
+
+    def test_with_flag_passes_custom_quarantine_to_elevated_child(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = io.StringIO()
+            custom = Path(d) / "custom_q"
+            with patch("storage_helper.__main__.full_scan",
+                       return_value=([], [self._finding(d)])), \
+                 patch("storage_helper.__main__.clean",
+                       return_value=self._needs_admin_result(d)), \
+                 patch("storage_helper.__main__.create_restore_point",
+                       return_value=(False, "skipped")), \
+                 patch("storage_helper.__main__.elevated_delete",
+                       return_value={"ok": True, "results": [{"ok": True, "bytes": 1}],
+                                     "quarantine": str(custom)}) as elev, \
+                 contextlib.redirect_stdout(out):
+                rc = main(["clean", "--category", "T", "--yes", "--elevate",
+                           "--quarantine", str(custom)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(elev.call_args.kwargs["quarantine"], custom)
 
 
 if __name__ == "__main__":

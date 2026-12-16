@@ -131,6 +131,16 @@ class SystemCleanupTests(unittest.TestCase):
             self.assertTrue(out)
             self.assertFalse(any(o["dism"] for o in out))
 
+    def test_software_distribution_is_never_marked_as_dism(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d) / "Windows"; w.mkdir()
+            (w / "SoftwareDistribution" / "Download").mkdir(parents=True)
+            out = system_cleanup_status(windows_dir=w)
+            entry = next(o for o in out if o["name"] == "SoftwareDistribution\\Download")
+            self.assertFalse(entry["dism"])
+            self.assertIn("DISM does not", entry["guidance"])
+            self.assertFalse(any(o["dism"] for o in out))
+
     def test_winsxs_measured_once_without_the_20k_quick_cap(self):
         with tempfile.TemporaryDirectory() as d:
             w = Path(d) / "Windows"; w.mkdir()
@@ -146,6 +156,25 @@ class SystemCleanupTests(unittest.TestCase):
 
 
 class WindowsOldGuidanceTests(unittest.TestCase):
+    def test_safe_action_keeps_stdout_and_stderr_in_the_result(self):
+        class R:
+            returncode = 0
+            stdout = "progress out"
+            stderr = "warning err"
+        seen = []
+
+        def runner(cmd, **kw):
+            seen.append(cmd)
+            return R()
+
+        entry = {"action": "dism", "command": ["DISM.exe", "/Online"]}
+        with patch("storage_helper.knowledge.sys.platform", "win32"):
+            res = run_safe_action(entry, dry_run=False, _runner=runner)
+        self.assertTrue(res["ok"])
+        self.assertEqual(seen, [entry["command"]])
+        self.assertIn("progress out", res["output_tail"])
+        self.assertIn("warning err", res["output_tail"])
+
     def test_safe_action_is_guidance_only_and_runs_nothing(self):
         e = explain(r"C:\Windows.old")
         self.assertEqual(e["action"], "manual")

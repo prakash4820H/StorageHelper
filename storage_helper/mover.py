@@ -230,9 +230,9 @@ def _default_launcher(exe: Path, wait: float = 8.0, probe=None) -> bool:
         except subprocess.TimeoutExpired:
             proc.kill()
         return True
-    if proc.returncode == 0:
-        return True
     probe = probe or _probe_running_processes
+    # Exit code 0 alone is not proof of launch: a stub/updater can exit cleanly.
+    # Require a process from the app folder to still be running.
     return bool(probe(exe.parent))
 
 
@@ -245,11 +245,21 @@ def _drive_key(path: Path) -> str:
 
 
 def _target_root(target: str | Path) -> Path:
-    """'D:', 'D:\\', 'D:/Apps' -> a real root path, never drive-relative ('D:App')."""
+    """'D:', 'D:\\', 'D:/Apps' -> a real absolute path with a drive.
+
+    Empty, relative and drive-relative ('D:App') targets are rejected.
+    """
     raw = str(target or "").strip().strip('"')
+    if not raw:
+        raise ValueError("no target drive given")
     if len(raw) == 2 and raw[1] == ":":
         raw += "\\"
-    return Path(raw) if raw else Path("")
+    p = Path(raw)
+    if len(p.drive) != 2 or p.drive[1] != ":" or not p.is_absolute():
+        raise ValueError(f"target must be an absolute path with a drive (e.g. D: or D:\\Apps): {target}")
+    if p.exists() and p.is_file():
+        raise ValueError(f"target is a file, not a folder: {target}")
+    return p
 
 
 def _free_bytes(path: Path) -> int:
@@ -266,7 +276,9 @@ def _probe_running_processes(root: Path) -> list[str]:
     """Best-effort: paths of processes already running from inside `root`."""
     if not sys.platform.startswith("win"):
         return []
-    esc = str(root).replace("'", "''")
+    # A trailing separator gives a real folder boundary: C:\App2 must not match C:\App.
+    esc = str(root).rstrip("\\/") + "\\"
+    esc = esc.replace("'", "''")
     script = ("(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and "
               f"$_.Path.StartsWith('{esc}', [StringComparison]::OrdinalIgnoreCase) }} | "
               "Select-Object -First 3 -ExpandProperty Path)")
@@ -280,32 +292,57 @@ def _probe_running_processes(root: Path) -> list[str]:
     return [line.strip() for line in (r.stdout or "").splitlines() if line.strip()]
 
 
+def _walk_error(exc: OSError) -> None:
+    """os.walk callback: an unreadable folder must fail the job, not be skipped."""
+    raise exc
+
+
+def _copy_link(sp: Path, dp: Path) -> None:
+    """Recreate a file or folder link; failure is an error, never silent."""
+    try:
+        target = os.readlink(sp)
+        if _is_link_dir(sp):
+            try:
+                dp.symlink_to(target, target_is_directory=True)
+            except OSError:
+                # Junctions can be recreated by the Win32 helper without a privilege.
+                import _winapi
+                link_target = (sp.parent / target).resolve() if not Path(target).is_absolute() else Path(target)
+                _winapi.CreateJunction(str(link_target), str(dp))
+        else:
+            dp.symlink_to(target)
+    except OSError as exc:
+        raise RuntimeError(f"could not copy link {sp}: {exc}") from exc
+
+
 def _copy_tree(src: Path, dest: Path, progress=None, cancel=None,
                total: int | None = None) -> tuple[int, int]:
-    """Copy src -> dest (new dir), skipping reparse points; reports progress."""
+    """Copy src -> dest (new dir), recreating links and failing on unreadable dirs."""
     total_bytes = max(1, total or dir_size(src))
     done = files = 0
     dest.mkdir(parents=True, exist_ok=True)
-    for root, dirs, filenames in os.walk(src, onerror=lambda e: None):
-        dirs[:] = [d for d in dirs if not _is_link_dir(Path(root) / d)]
+    for root, dirs, filenames in os.walk(src, onerror=_walk_error):
         rel = Path(root).relative_to(src)
         target_root = dest / rel if rel.parts else dest
         target_root.mkdir(parents=True, exist_ok=True)
+        # Recreate folder links verbatim, but never walk into them (loops).
+        walk_dirs = []
+        for d in dirs:
+            sp_dir = Path(root) / d
+            if _is_link_dir(sp_dir):
+                _copy_link(sp_dir, target_root / d)
+            else:
+                walk_dirs.append(d)
+        dirs[:] = walk_dirs
         for name in filenames:
             sp = Path(root) / name
             dp = target_root / name
-            if sp.is_symlink():
-                try:
-                    dp.symlink_to(os.readlink(sp), target_is_directory=sp.is_dir())
-                except OSError:
-                    pass
+            if sp.is_symlink() or _is_link_dir(sp):
+                _copy_link(sp, dp)
                 continue
             shutil.copy2(sp, dp)
             files += 1
-            try:
-                done += sp.stat().st_size
-            except OSError:
-                pass
+            done += sp.stat().st_size
             if cancel is not None and cancel():
                 raise RuntimeError("move cancelled by user")
             if progress is not None and files % 25 == 0:
@@ -327,18 +364,41 @@ def _file_digest(path: Path) -> str | None:
 
 
 def _verify_tree(src: Path, dest: Path) -> tuple[bool, str]:
-    """Byte-for-byte comparison of every regular file; junctions are skipped."""
+    """Byte-for-byte comparison of regular files; links must also exist in dest."""
     if not dest.is_dir():
         return False, f"destination folder missing: {dest}"
-    count = 0
-    for root, dirs, filenames in os.walk(src, onerror=lambda e: None):
-        dirs[:] = [d for d in dirs if not _is_link_dir(Path(root) / d)]
+    count = links = 0
+    errors: list[OSError] = []
+
+    def _onerror(exc: OSError) -> None:
+        errors.append(exc)
+
+    for root, dirs, filenames in os.walk(src, onerror=_onerror):
         rel = Path(root).relative_to(src)
+        walk_dirs = []
+        for d in dirs:
+            sp_dir = Path(root) / d
+            if _is_link_dir(sp_dir):
+                dp_dir = dest / rel / d
+                if not (_is_link_dir(dp_dir) and dp_dir.exists()):
+                    return False, f"link mismatch: {sp_dir}"
+                links += 1
+            else:
+                walk_dirs.append(d)
+        dirs[:] = walk_dirs
         for name in filenames:
             sp = Path(root) / name
-            if sp.is_symlink():
-                continue
             dp = (dest / rel / name) if rel.parts else (dest / name)
+            if sp.is_symlink() or _is_link_dir(sp):
+                if not (dp.is_symlink() or _is_link_dir(dp)):
+                    return False, f"link mismatch: {sp}"
+                try:
+                    if sp.is_symlink() and dp.is_symlink() and os.readlink(sp) != os.readlink(dp):
+                        return False, f"link target mismatch: {sp}"
+                except OSError as e:
+                    return False, f"unreadable link during verification: {sp} ({e})"
+                links += 1
+                continue
             count += 1
             try:
                 if not dp.is_file() or dp.stat().st_size != sp.stat().st_size:
@@ -347,7 +407,42 @@ def _verify_tree(src: Path, dest: Path) -> tuple[bool, str]:
                     return False, f"content mismatch: {sp}"
             except OSError as e:
                 return False, f"unreadable during verification: {sp} ({e})"
-    return True, f"{count} files byte-identical"
+    if errors:
+        return False, f"unreadable folder during verification: {errors[0]}"
+    detail = f"{count} files byte-identical"
+    if links:
+        detail += f", {links} links verified"
+    return True, detail
+
+
+def _create_junction(link: Path, target: Path, runner) -> None:
+    """Create an NTFS junction without a cmd.exe shell string.
+
+    The production path uses the Win32 helper directly, so path metacharacters
+    (`&`, `|`, `(`, `)`, `^`, `%`) can never reach a command interpreter.
+    An injected runner is still used by tests that simulate creation failure.
+    """
+    if runner is not subprocess.run:
+        r = runner(["mklink", "/J", str(link), str(target)],
+                   capture_output=True, timeout=60)
+        if r.returncode != 0:
+            err = r.stderr
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace")
+            raise RuntimeError(f"junction creation failed: {str(err or '').strip() or 'unknown error'}")
+        return
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        return
+    except (ImportError, AttributeError):
+        pass
+    except OSError as exc:
+        raise RuntimeError(f"junction creation failed: {exc}") from exc
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+    except OSError as exc:
+        raise RuntimeError(f"junction creation failed: {exc}") from exc
 
 
 def junction_move(app: InstalledApp, target_drive: str, dry_run: bool = False,
@@ -376,9 +471,10 @@ def junction_move(app: InstalledApp, target_drive: str, dry_run: bool = False,
         return {"ok": False, "error": "install location not found"}
     if src.parent == src:
         return {"ok": False, "error": "refusing to move a drive root"}
-    dest_root = _target_root(target_drive)
-    if not str(dest_root).strip():
-        return {"ok": False, "error": "no target drive given"}
+    try:
+        dest_root = _target_root(target_drive)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     same_drive = bool(_drive_key(src)) and _drive_key(src) == _drive_key(dest_root)
     same_place = str(dest_root).lower().rstrip("\\") == str(src.parent).lower().rstrip("\\")
     if same_place:
@@ -430,18 +526,19 @@ def junction_move(app: InstalledApp, target_drive: str, dry_run: bool = False,
         if not verified:
             raise RuntimeError(f"copy verification failed: {detail}")
         src.rename(backup)
-        r = _runner(["cmd.exe", "/c", "mklink", "/J", str(src), str(dest)],
-                    capture_output=True, timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError(f"mklink failed: {r.stderr!r}")
+        _create_junction(src, dest, _runner)
         if not (_is_link_dir(src) and src.exists() and any(src.iterdir())):
             raise RuntimeError("junction verification failed")
         exe = find_main_exe(src, app.name)
+        launch_verified = False
         if exe is not None:
             started = _launcher(exe) if _launcher is not None else \
                 _default_launcher(exe, probe=probe)
             if not started:
                 raise RuntimeError(f"launch verification failed for {exe.name}")
+            launch_verified = True
+        else:
+            warnings.append("no main executable found — launch was not verified")
         backup_size = dir_size(backup)
         backup_removed = True
         try:
@@ -450,7 +547,8 @@ def junction_move(app: InstalledApp, target_drive: str, dry_run: bool = False,
             backup_removed = False
             warnings.append(f"backup kept at {backup} — delete it to free the space ({exc})")
         result = {"ok": True, "from": str(src), "to": str(dest), "strategy": "junction",
-                  "verified_exe": str(exe) if exe else "", "files_copied": files,
+                  "verified_exe": str(exe) if exe else "", "launch_verified": launch_verified,
+                  "files_copied": files,
                   "bytes_copied": copied, "copy_check": detail,
                   "freed_bytes": backup_size if backup_removed else 0}
         if warnings:

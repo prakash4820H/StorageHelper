@@ -56,7 +56,7 @@ class CleanerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "junk.tmp"; p.write_bytes(b"x")
             f = [Finding("Temp", str(p), p.stat().st_size, Risk.GREEN, "test")]
-            res = clean(f, confirm=False)
+            res = clean(f, confirm=False, log_path=Path(d) / "log.jsonl")
             self.assertTrue(p.exists())
             self.assertEqual(res["bytes"], 1)
 

@@ -89,6 +89,84 @@ class TruthfulAccountingTests(unittest.TestCase):
 
 
 class RestoreTests(unittest.TestCase):
+    def _seed_record(self, q, log, dest, original):
+        q.mkdir(parents=True, exist_ok=True)
+        dest = Path(dest)
+        dest.write_bytes(b"new")
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+                                 "action": "quarantined", "path": str(original),
+                                 "bytes": 3, "quarantine_dest": str(dest),
+                                 "undo": "manual"}) + "\n")
+        return dest
+
+    def test_same_named_file_outside_quarantine_is_not_restored(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+            logged = seed(q, log, "photo.jpg", 3, datetime.now(timezone.utc))
+            outside = Path(d) / "photo.jpg"; outside.write_bytes(b"other")
+            res = restore_quarantine(outside, log, root=q)
+            self.assertFalse(res["ok"])
+            self.assertTrue(outside.exists())
+            self.assertTrue(logged.exists())
+
+    def test_exact_logged_quarantine_path_is_restored(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+            orig = Path(d) / "orig" / "photo.jpg"
+            dest = self._seed_record(q, log, q / "photo.jpg", orig)
+            res = restore_quarantine(dest, log, root=q)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(orig.read_bytes(), b"new")
+            self.assertFalse(dest.exists())
+
+    def test_traversal_outside_quarantine_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+            outside = Path(d) / "outside.bin"; outside.write_bytes(b"x")
+            orig = Path(d) / "orig.bin"
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+                                     "action": "quarantined", "path": str(orig),
+                                     "bytes": 1, "quarantine_dest": str(outside)}) + "\n")
+            res = restore_quarantine(outside, log, root=q)
+            self.assertFalse(res["ok"])
+            self.assertIn("outside the quarantine", res["error"])
+            self.assertFalse(orig.exists())
+            self.assertTrue(outside.exists())
+
+    def test_protected_or_root_original_path_is_rejected(self):
+        for original in [r"C:\Windows\System32\kernel32.dll", "D:\\"]:
+            with self.subTest(original=original):
+                with tempfile.TemporaryDirectory() as d:
+                    q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+                    dest = self._seed_record(q, log, q / "x.bin", original)
+                    res = restore_quarantine(dest, log, root=q, overwrite=True)
+                    self.assertFalse(res["ok"])
+                    self.assertTrue(dest.exists())
+
+    def test_overwrite_replaces_target_and_removes_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+            target = Path(d) / "a.bin"; target.write_bytes(b"old")
+            dest = self._seed_record(q, log, q / "a.bin", target)
+            res = restore_quarantine(dest, log, root=q, overwrite=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual(list(Path(d).glob("*restore_backup*")) , [])
+
+    def test_failed_overwrite_keeps_the_old_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+            target = Path(d) / "a.bin"; target.write_bytes(b"old")
+            dest = self._seed_record(q, log, q / "a.bin", target)
+            with patch("storage_helper.cleaner.shutil.move", side_effect=OSError("disk full")):
+                res = restore_quarantine(dest, log, root=q, overwrite=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertTrue(dest.exists())
+            self.assertEqual(list(Path(d).glob("*restore_backup*")), [])
+
     def test_restore_recreates_identical_readable_file(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "photo.jpg"
@@ -181,11 +259,33 @@ class PurgeTests(unittest.TestCase):
                 res = empty_quarantine(q, log, dry_run=False)
             self.assertEqual(res["items"], 1)
             self.assertEqual(res["bytes"], 10)
+            self.assertFalse(res["ok"])
+            self.assertEqual([f["path"] for f in res["failed"]], [str(b)])
             self.assertTrue(b.exists())
             self.assertFalse(a.exists())
 
 
 class RetentionTests(unittest.TestCase):
+    def test_failed_purge_is_reported_in_the_policy_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = Path(d) / "q"; log = Path(d) / "l.jsonl"
+            now = datetime.now(timezone.utc)
+            old = seed(q, log, "old.tmp", 100, now - timedelta(days=40))
+            fresh = seed(q, log, "fresh.tmp", 50, now)
+            real = Path.unlink
+
+            def flaky(self, *args, **kwargs):
+                if self.name == old.name:
+                    raise PermissionError("in use")
+                return real(self, *args, **kwargs)
+
+            with patch.object(Path, "unlink", flaky):
+                res = enforce_quarantine_limits(q, log, max_age_days=30, max_bytes=10 ** 9)
+            self.assertFalse(res["ok"])
+            self.assertEqual([f["path"] for f in res["failed"]], [str(old)])
+            self.assertTrue(old.exists())
+            self.assertTrue(fresh.exists())
+
     def test_entries_older_than_the_age_cap_are_purged(self):
         with tempfile.TemporaryDirectory() as d:
             q = Path(d) / "q"; log = Path(d) / "l.jsonl"
@@ -276,6 +376,21 @@ class CliQuarantineTests(unittest.TestCase):
             rc, out = self._main(["quarantine", "purge", "x", "--yes"])
         self.assertEqual(rc, 0)
         self.assertIn("freed 99 B", out)
+
+    def test_prune_reports_failure_exit_code(self):
+        fake = {"ok": False, "dry_run": False, "removed": [], "bytes": 0, "kept": 1,
+                "failed": [{"path": "q/a", "error": "in use"}]}
+        with patch("storage_helper.__main__.enforce_quarantine_limits", return_value=fake):
+            rc, _ = self._main(["quarantine", "prune", "--yes"])
+        self.assertEqual(rc, 1)
+
+    def test_empty_reports_failure_exit_code_and_failed_list(self):
+        fake = {"ok": False, "dry_run": False, "items": 1, "bytes": 10,
+                "failed": [{"path": "q/b", "error": "in use"}]}
+        with patch("storage_helper.__main__.empty_quarantine", return_value=fake):
+            rc, out = self._main(["quarantine", "empty", "--yes"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Removed 1 quarantined items", out)
 
     def test_list_shows_the_policy(self):
         with patch("storage_helper.__main__.list_quarantine", return_value=[]):

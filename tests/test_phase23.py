@@ -4,7 +4,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from storage_helper.models import Finding, InstalledApp, Risk, is_protected_path, is_store_path
 from storage_helper.cleaner import clean, group_by_category, create_restore_point
-from storage_helper.mover import junction_move, move_strategy, plan_move, find_main_exe, store_move_guidance
+from storage_helper.mover import (junction_move, move_strategy, plan_move, find_main_exe,
+                                  store_move_guidance, _target_root)
 
 
 class CleanerSafetyTests(unittest.TestCase):
@@ -44,6 +45,62 @@ class CleanerSafetyTests(unittest.TestCase):
     def test_restore_point_graceful(self):
         ok, detail = create_restore_point()
         self.assertIsInstance(ok, bool); self.assertTrue(detail)
+
+
+class ProtectedPathRegressionTests(unittest.TestCase):
+    ENV = {"TEMP": r"C:\Users\me\AppData\Local\Temp",
+           "TMP": r"C:\Users\me\AppData\Local\Temp",
+           "SystemRoot": r"C:\Windows"}
+
+    def test_folders_merely_named_temp_stay_protected(self):
+        with patch.dict("os.environ", self.ENV):
+            for p in [r"C:\Windows\System32\temp\x.tmp",
+                      r"C:\Program Files\App\temp\x.tmp",
+                      r"C:\ProgramData\Microsoft\temp\x.tmp"]:
+                self.assertTrue(is_protected_path(p), p)
+
+    def test_real_temp_roots_are_allowed_after_normalization(self):
+        with patch.dict("os.environ", self.ENV):
+            for p in [r"C:\Users\me\AppData\Local\Temp\a.tmp",
+                      r"C:\Windows\Temp\a.tmp",
+                      r"D:\Temp\a.tmp",
+                      r"C:\Windows\System32\..\Temp\a.tmp"]:
+                self.assertFalse(is_protected_path(p), p)
+
+    def test_dotdot_cannot_hide_a_protected_file(self):
+        with patch.dict("os.environ", self.ENV):
+            self.assertTrue(is_protected_path(
+                r"C:\Windows\System32\..\System32\kernel32.dll"))
+
+
+class TargetRootRegressionTests(unittest.TestCase):
+    def test_empty_relative_and_drive_relative_targets_are_rejected(self):
+        for bad in ["", "   ", "Apps", "D:Apps", "D:relative\\sub"]:
+            with self.subTest(target=bad):
+                with self.assertRaises(ValueError):
+                    _target_root(bad)
+
+    def test_absolute_drive_targets_are_accepted(self):
+        self.assertEqual(str(_target_root("D:")), "D:\\")
+        self.assertEqual(str(_target_root("D:\\")), "D:\\")
+        self.assertEqual(str(_target_root("D:/Apps")), "D:\\Apps")
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(_target_root(d), Path(d))
+
+    def test_file_target_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "file.txt"; f.write_text("x")
+            with self.assertRaises(ValueError):
+                _target_root(f)
+
+    def test_junction_move_rejects_bad_target_before_copying(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "Game"; src.mkdir(); (src / "g.exe").write_bytes(b"x")
+            app = InstalledApp(name="Game", install_location=str(src), size_bytes=1)
+            res = junction_move(app, "", dry_run=False, _process_probe=lambda p: [])
+            self.assertFalse(res["ok"])
+            self.assertIn("no target drive", res["error"])
+            self.assertTrue((src / "g.exe").exists())
 
 
 def _cross_drive(p):

@@ -11,12 +11,14 @@ from .cleaner import (QUARANTINE_MAX_AGE_DAYS, QUARANTINE_MAX_BYTES, clean,
                       empty_recycle_bins, enforce_quarantine_limits, group_by_category,
                       list_quarantine, purge_quarantine, recycle_bin_drive, restore_quarantine)
 from .mover import junction_move, move_strategy, plan_move, remove_junction
-from .ai import OllamaClient, plan_move_with_ai, summarize_report, DEFAULT_MODEL
+from .ai import AIModelError, OllamaClient, plan_move_with_ai, summarize_report
 from .elevate import elevated_delete, format_elevated, run_job
 from .scanner import biggest_files
 from .knowledge import explain, run_safe_action, system_cleanup_status
 from .snapshots import save_snapshot, save_snapshot_history, load_snapshot, diff_snapshots, format_diff
 from .models import fmt_size, Risk
+from .duplicates import find_duplicate_groups, DEFAULT_MIN_SIZE
+from .reports import normalize_report_data, report_from_snapshot, write_csv_report, write_html_report
 
 
 def _print_apps_by_drive(apps, limit_per_drive: int = 15):
@@ -42,6 +44,12 @@ def cmd_drives(args) -> int:
         for a in lst[:25]:
             print(f"    {a.name}  {fmt_size(a.size_bytes)}  [{a.source}]  {a.install_location}")
     return 0
+
+
+def _report_data(apps=None, findings=None, duplicates=None, title="StorageHelper Report") -> dict:
+    drives = {d: drive_usage(d) for d in __import__("storage_helper.scanner", fromlist=["list_drives"]).list_drives()}
+    return normalize_report_data(apps=apps, findings=findings, duplicates=duplicates,
+                                 drive_usage=drives, title=title)
 
 
 def cmd_scan(args) -> int:
@@ -70,12 +78,24 @@ def cmd_scan(args) -> int:
             "findings": [{**f.__dict__, "risk": f.risk.value} for f in findings],
         }, indent=2), encoding="utf-8")
         print(f"\nFull report written to {args.json}")
+    if getattr(args, "html", "") or getattr(args, "csv", ""):
+        data = _report_data(apps=apps, findings=findings)
+        if args.html:
+            write_html_report(data, Path(args.html))
+            print(f"HTML report written to {args.html}")
+        if args.csv:
+            write_csv_report(data, Path(args.csv))
+            print(f"CSV report written to {args.csv}")
     if getattr(args, "ai_summary", False):
         by = group_by_drive(apps)
         lines = [f"{d}: {len(by[d])} apps, {fmt_size(sum(a.size_bytes for a in by[d]))}" for d in sorted(by)]
         text = "Storage scan: " + "; ".join(lines) + f". Reclaimable (green): {fmt_size(totals.get('green', 0))}."
-        summary = summarize_report(text, model=args.model)
-        print(f"\nAI summary: {summary or '(AI unavailable - Ollama not running?)'}")
+        try:
+            summary = summarize_report(text, model=args.model)
+        except AIModelError as e:
+            print(f"\nAI summary unavailable: {e}", file=sys.stderr)
+            return 1
+        print(f"\nAI summary: {summary or '(Ollama returned no text - try another model with --model)'}")
     return 0
 
 
@@ -144,8 +164,16 @@ def cmd_clean(args) -> int:
               f"freed {fmt_size(retention.get('bytes', 0))} "
               f"(older than {QUARANTINE_MAX_AGE_DAYS} days or over "
               f"{fmt_size(QUARANTINE_MAX_BYTES)}).")
+    failed = bool(res.get("skipped"))
+    if retention and (retention.get("failed") or retention.get("ok") is False):
+        failed = True
+        print(f"Quarantine policy: {len(retention.get('failed') or [])} item(s) could not be purged.")
+    for w in res.get("warnings") or []:
+        print(f"  warning: {w.get('path')}: {w.get('why')}", file=sys.stderr)
     for letter, r in (empty_recycle_bins(bin_drives, dry_run=False) if bin_drives else {}).items():
         print(f"Recycle Bin ({letter}:): {r.get('message') or ('emptied' if r.get('ok') else 'failed')}")
+        if not r.get("ok"):
+            failed = True
     denied = res.get("needs_admin") or []
     if denied:
         total = sum(d.get("size", 0) for d in denied)
@@ -153,15 +181,19 @@ def cmd_clean(args) -> int:
               "(Windows denied access — not counted as handled)")
         if args.elevate:
             print("Asking Windows for administrator rights for just these items (one UAC prompt)…")
+            elev_quarantine = None if args.delete else (
+                Path(args.quarantine) if args.quarantine else default_quarantine_root())
             elev = elevated_delete(denied, permanent=args.delete,
-                                   quarantine=None if args.delete else default_quarantine_root())
+                                   quarantine=elev_quarantine)
             for line in format_elevated(elev, fmt_size):
                 print(f"  {line}")
+            if not elev.get("ok"):
+                failed = True
         else:
             print("Add --elevate to retry only these items as administrator.")
     for s in res["skipped"][:10]:
         print(f"  skipped: {s}")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_elevated_delete(args) -> int:
@@ -225,7 +257,12 @@ def cmd_quarantine(args) -> int:
         else:
             print(f"Purged {len(names)} items, freed {fmt_size(res['bytes'])} "
                   f"(kept {res['kept']}).")
-        return 0
+            failed_items = res.get("failed") or []
+            if failed_items:
+                print(f"Failed to purge {len(failed_items)} item(s):", file=sys.stderr)
+                for item in failed_items[:10]:
+                    print(f"  {item.get('path')}: {item.get('error')}", file=sys.stderr)
+        return 0 if res.get("ok", True) else 1
     res = empty_quarantine(dry_run=not args.yes)
     if res.get("dry_run"):
         print(f"Would permanently delete {res['items']} quarantined items, "
@@ -233,7 +270,12 @@ def cmd_quarantine(args) -> int:
         print("Run: quarantine empty --yes")
     else:
         print(f"Removed {res['items']} quarantined items, freed {fmt_size(res['bytes'])}.")
-    return 0
+        failed_items = res.get("failed") or []
+        if failed_items:
+            print(f"Failed to purge {len(failed_items)} item(s):", file=sys.stderr)
+            for item in failed_items[:10]:
+                print(f"  {item.get('path')}: {item.get('error')}", file=sys.stderr)
+    return 0 if res.get("ok", True) else 1
 
 
 def cmd_move(args) -> int:
@@ -246,24 +288,50 @@ def cmd_move(args) -> int:
                 print(f"  {a.name}  [{move_strategy(a)}]  {fmt_size(a.size_bytes)}  {a.install_location}")
         return 0
     if getattr(args, "remove_junction", ""):
-        print(json.dumps(remove_junction(args.remove_junction), indent=2))
-        return 0
-    match = next((a for a in apps if args.app.lower() in a.name.lower()), None)
-    if not match:
-        print(f"App not found: {args.app}. Use --list to see apps.", file=sys.stderr)
+        res = remove_junction(args.remove_junction)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    query = (args.app or "").strip()
+    if not query:
+        print("Give --app <name> (or use --list).", file=sys.stderr)
         return 1
+    exact = [a for a in apps if a.name.lower() == query.lower()]
+    if len(exact) == 1:
+        match = exact[0]
+    elif len(exact) > 1:
+        print(f"More than one app is named {query!r}: "
+              f"{', '.join(a.name + ' ' + a.install_location for a in exact)}", file=sys.stderr)
+        return 1
+    else:
+        matches = [a for a in apps if query.lower() in a.name.lower()]
+        if len(matches) > 1:
+            names = sorted({a.name for a in matches})
+            print(f"Ambiguous --app {query!r}: matches {', '.join(names[:10])}. "
+                  "Use the exact app name.", file=sys.stderr)
+            return 1
+        if not matches:
+            print(f"App not found: {query}. Use --list to see apps.", file=sys.stderr)
+            return 1
+        match = matches[0]
     strat = move_strategy(match)
     print(f"{match.name}: strategy = {strat}  (from {match.drive})")
     ai_plan = None
+    ai_failed = False
     if getattr(args, "ai", False):
-        ai_plan = plan_move_with_ai(match, args.target or "D:",
-                                    client=OllamaClient(), model=args.model)
-        if ai_plan is None:
-            print("AI unavailable (Ollama not running or bad replies) - falling back to rule-based plan.")
-        else:
-            print(f"AI plan (advisory, model={args.model}):")
+        try:
+            ai_plan = plan_move_with_ai(match, args.target or "D:",
+                                        client=OllamaClient(), model=args.model)
+        except AIModelError as e:
+            print(f"AI plan unavailable: {e}", file=sys.stderr)
+            ai_failed = True
+        if ai_plan is None and not ai_failed:
+            print("AI unavailable (model reply was not a valid plan) - falling back to rule-based plan.")
+        elif ai_plan is not None:
+            print(f"AI plan (advisory, model={ai_plan.get('model', '?')}):")
             print(json.dumps(ai_plan, indent=2))
     print(json.dumps(plan_move(match, args.target, ai_plan=ai_plan), indent=2))
+    if ai_failed:
+        return 1
     if strat != "junction":
         print("No automatic move for this strategy — follow the steps above.")
         return 0
@@ -286,9 +354,22 @@ def cmd_diff(args) -> int:
 
 def cmd_biggest(args) -> int:
     from pathlib import Path as _P
-    drive = (args.drive if args.drive.endswith(":") else args.drive + ":") if args.drive else ""
+    raw_drive = (args.drive or "").strip()
+    if raw_drive:
+        # Accept D, D:, D:\ and D:/ as the same drive.
+        letter = raw_drive.rstrip(":\\/").upper()
+        if len(letter) != 1 or not letter.isalpha():
+            print(f"Invalid drive: {args.drive} (use a letter such as D:)", file=sys.stderr)
+            return 1
+        drive = letter + ":"
+    else:
+        drive = ""
     roots = [_P(drive + chr(92))] if drive else None
-    print(f"Scanning{' ' + args.drive if args.drive else ' all drives'} for largest files (read-only)...")
+    extra_paths = [p for p in (getattr(args, "path", None) or []) if p]
+    if extra_paths:
+        roots = [_P(p) for p in extra_paths]
+    label = ", ".join(extra_paths) if extra_paths else (args.drive if args.drive else "all drives")
+    print(f"Scanning {label} for largest files (read-only)...")
     stats: dict = {}
     items = biggest_files(roots=roots, top=args.top, stats=stats)
     total = sum(s for s, _ in items)
@@ -310,10 +391,69 @@ def cmd_explain(args) -> int:
     print(f"  What: {e['what']}")
     print(f"  Safe? {e['safe']}")
     if e.get("command"):
-        print(f"  Safe action: {' '.join(e['command'])}")
+        print(f"  Recommended action: {' '.join(e['command'])}")
     print(f"  Note: {e['note']}")
+    print(f"  Could break: {e.get('breaks', '')}")
+    print(f"  Source: {e.get('source', '')} (checked {e.get('verified', '')}, confidence {e.get('confidence', '')})")
     if args.run:
-        print(json.dumps(run_safe_action(e, dry_run=False), indent=2))
+        res = run_safe_action(e, dry_run=False)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    return 0
+
+
+def cmd_duplicates(args) -> int:
+    roots = [Path(r) for r in (args.root or [])] or None
+    min_size = int(float(args.min_mb) * 1024 * 1024) if args.min_mb is not None else DEFAULT_MIN_SIZE
+    stats: dict = {}
+    groups = find_duplicate_groups(roots=roots, min_size=max(1, min_size),
+                                   max_files=args.max_files, stats=stats)
+    from .filesystem import path_kind
+    kinds = {path_kind(r) for r in (stats.get("roots") or [])}
+    if "network" in kinds:
+        print("Note: network paths are slower and may report logical sizes only.")
+    if "wsl" in kinds:
+        print("Note: WSL paths work through \\\\wsl.localhost; virtual disk (.vhdx) sizes are reported on disk.")
+    wasted = sum(g.wasted_bytes for g in groups)
+    print(f"Duplicate groups: {len(groups)} · extra space: {fmt_size(wasted)} "
+          f"· files checked: {stats.get('files_considered', 0):,}")
+    if stats.get("cloud_skipped"):
+        print(f"Skipped {stats['cloud_skipped']:,} online-only cloud file(s) to avoid downloading them.")
+    if stats.get("truncated"):
+        print("Note: file cap reached; some files were not checked.")
+    for g in groups[:40]:
+        print(f"\n  {fmt_size(g.size_bytes)} each · keep: {g.keeper}")
+        for p in g.paths:
+            marker = "KEEP" if p == g.keeper else "extra"
+            print(f"    [{marker}] {p}")
+    if args.json:
+        Path(args.json).write_text(json.dumps([g.as_dict() for g in groups], indent=2), encoding="utf-8")
+        print(f"\nJSON written to {args.json}")
+    if args.html or args.csv:
+        data = normalize_report_data(duplicates=groups, title="StorageHelper Duplicate Report")
+        if args.html:
+            write_html_report(data, Path(args.html))
+            print(f"HTML report written to {args.html}")
+        if args.csv:
+            write_csv_report(data, Path(args.csv))
+            print(f"CSV report written to {args.csv}")
+    return 0
+
+
+def cmd_report(args) -> int:
+    if args.snapshot:
+        data = report_from_snapshot(load_snapshot(Path(args.snapshot)))
+    else:
+        apps, findings = full_scan()
+        data = _report_data(apps=apps, findings=findings)
+    if args.html:
+        write_html_report(data, Path(args.html))
+        print(f"HTML report written to {args.html}")
+    if args.csv:
+        write_csv_report(data, Path(args.csv))
+        print(f"CSV report written to {args.csv}")
+    if not args.html and not args.csv:
+        print(json.dumps(data, indent=2))
     return 0
 
 
@@ -322,9 +462,13 @@ def cmd_system_cleanup(args) -> int:
     items = system_cleanup_status()
     for item in items:
         print(f"  {item['name']}: {item['size_h']}  {item['path']}")
+    for item in items:
+        if item.get("guidance"):
+            print(f"  Note ({item['name']}): {item['guidance']}")
     if not any(item.get("dism") for item in items):
         print("\nNo DISM component-store cleanup target detected.")
         print("Windows.old is removed via Disk Cleanup > Clean up system files (not DISM).")
+        print("Windows Update cache is cleared in Settings > System > Storage > Temporary files, not DISM.")
         print("hiberfil.sys is disabled with powercfg /h off (only if you never hibernate).")
         return 0
     entry = {"action": "dism",
@@ -332,10 +476,12 @@ def cmd_system_cleanup(args) -> int:
              "note": "Official Microsoft component cleanup (needs admin, may take a while)."}
     if args.yes:
         print("Running DISM component cleanup (official tool, not hand-deletion)...")
-        print(json.dumps(run_safe_action(entry, dry_run=False), indent=2))
-    else:
-        print("\nDry run. To run the official cleanup: system-cleanup --yes  (admin required)")
-        print("Windows.old is removed via Disk Cleanup > Clean up system files (not DISM).")
+        res = run_safe_action(entry, dry_run=False)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print("\nDry run. To run the official cleanup: system-cleanup --yes  (admin required)")
+    print("Windows.old is removed via Disk Cleanup > Clean up system files (not DISM).")
+    print("Windows Update cache is cleared in Settings > System > Storage > Temporary files, not DISM.")
     return 0
 
 
@@ -350,18 +496,34 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("drives"); d.set_defaults(fn=cmd_drives)
     b = sub.add_parser("biggest"); b.add_argument("--top", type=int, default=50)
-    b.add_argument("--drive", default=""); b.set_defaults(fn=cmd_biggest)
+    b.add_argument("--drive", default="")
+    b.add_argument("--path", action="append", default=[],
+                   help="folder or UNC path such as \\\\server\\share or \\\\wsl.localhost\\Ubuntu")
+    b.set_defaults(fn=cmd_biggest)
     x = sub.add_parser("explain"); x.add_argument("path"); x.add_argument("--run", action="store_true")
     x.set_defaults(fn=cmd_explain)
     y = sub.add_parser("system-cleanup"); y.add_argument("--yes", action="store_true")
     y.set_defaults(fn=cmd_system_cleanup)
     y2 = sub.add_parser("diff"); y2.add_argument("old"); y2.add_argument("new")
     y2.set_defaults(fn=cmd_diff)
+    du = sub.add_parser("duplicates")
+    du.add_argument("--root", action="append", default=[],
+                    help="folder or UNC path to scan (repeatable; default: all drives)")
+    du.add_argument("--min-mb", type=float, default=1.0, help="smallest file in MiB (default 1)")
+    du.add_argument("--max-files", type=int, default=200000)
+    du.add_argument("--json", default=""); du.add_argument("--html", default="")
+    du.add_argument("--csv", default=""); du.set_defaults(fn=cmd_duplicates)
+    rp = sub.add_parser("report")
+    rp.add_argument("--snapshot", default="", help="build from a saved snapshot instead of a new scan")
+    rp.add_argument("--html", default=""); rp.add_argument("--csv", default="")
+    rp.set_defaults(fn=cmd_report)
     s = sub.add_parser("scan"); s.add_argument("--json", default="")
+    s.add_argument("--html", default=""); s.add_argument("--csv", default="")
     s.add_argument("--snapshot", default="")
     s.add_argument("--snapshot-dir", default="")
     s.add_argument("--keep", type=int, default=12)
-    s.add_argument("--ai-summary", action="store_true"); s.add_argument("--model", default=DEFAULT_MODEL)
+    s.add_argument("--ai-summary", action="store_true")
+    s.add_argument("--model", default=None, help="Ollama model (default: auto-pick installed)")
     s.set_defaults(fn=cmd_scan)
     c = sub.add_parser("clean"); c.add_argument("--yes", action="store_true")
     c.add_argument("--category", default=""); c.add_argument("--interactive", action="store_true")
@@ -380,7 +542,8 @@ def main(argv=None) -> int:
     m = sub.add_parser("move"); m.add_argument("--app", default="")
     m.add_argument("--target", default=""); m.add_argument("--list", action="store_true")
     m.add_argument("--yes", action="store_true")
-    m.add_argument("--ai", action="store_true"); m.add_argument("--model", default=DEFAULT_MODEL)
+    m.add_argument("--ai", action="store_true")
+    m.add_argument("--model", default=None, help="Ollama model (default: auto-pick installed)")
     m.add_argument("--remove-junction", default="")
     m.set_defaults(fn=cmd_move)
     args = ap.parse_args(argv)

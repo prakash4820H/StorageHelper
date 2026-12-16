@@ -1,5 +1,6 @@
 """Data models for StorageHelper."""
 from __future__ import annotations
+import os
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -44,10 +45,16 @@ class Finding:
     reason: str
     rel_path: str = ""           # relative path inside category root, if any
     item_count: int = 1          # files inside (Recycle Bins are one aggregated row)
+    allocated_bytes: int = 0     # bytes on disk; 0 means same as size_bytes
 
     @property
     def size_mb(self) -> float:
         return self.size_bytes / (1024 * 1024)
+
+    @property
+    def on_disk_bytes(self) -> int:
+        """Allocated size when known, otherwise the logical size."""
+        return self.allocated_bytes or self.size_bytes
 
 
 # Apps that must never be moved/deleted by this tool (drivers, security, OS,
@@ -98,15 +105,50 @@ def is_blocklisted(app: InstalledApp) -> bool:
     return any(k in name for k in BLOCKLIST_KEYWORDS)
 
 
+def _resolved_path(path: str | Path) -> Path:
+    """Normalize `..`, separators and links without touching disk."""
+    try:
+        return Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return Path(path)
+
+
+def _temp_roots() -> list[Path]:
+    """Only the real temp folders: %TEMP%, the Windows Temp folder, <drive>:\\Temp."""
+    roots: list[Path] = []
+    for key in ("TEMP", "TMP"):
+        if os.environ.get(key):
+            roots.append(_resolved_path(os.environ[key]))
+    windows = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    roots.append(_resolved_path(Path(windows) / "Temp"))
+    return roots
+
+
+def _is_real_temp_path(p: Path) -> bool:
+    """True only inside a real temp root (never any folder merely named 'temp')."""
+    for root in _temp_roots():
+        try:
+            if p == root or p.is_relative_to(root):
+                return True
+        except (OSError, ValueError):
+            continue
+    parts = p.parts
+    # Drive-root Temp folder, e.g. D:\Temp or D:\Temp\file.tmp.
+    if (len(parts) >= 2 and len(parts[0]) == 3 and parts[0][1] == ":"
+            and parts[0][2] in "\\/" and parts[1].lower() == "temp"):
+        return True
+    return False
+
+
 def is_protected_path(path: str | Path) -> bool:
-    raw = str(path).lower().replace("/", "\\")
-    # Explicit allowance: temp folders are the intended 🟢 delete target.
-    if "\\windows\\temp\\" in "\\" + raw + "\\" or raw.rstrip("\\").endswith("\\temp"):
+    resolved = _resolved_path(path)
+    if _is_real_temp_path(resolved):
         return False
-    p = "\\" + raw.strip("\\") + "\\"
+    norm = str(resolved).lower().replace("/", "\\")
+    p = "\\" + norm.strip("\\") + "\\"
     if any(x in p for x in PROTECTED_ANY_DRIVE):
         return True
-    return any(str(path).lower().replace("/", "\\").startswith(x) for x in PROTECTED_PREFIXES)
+    return any(norm.startswith(x) for x in PROTECTED_PREFIXES)
 
 
 SYSTEM_ANY_DRIVE = (

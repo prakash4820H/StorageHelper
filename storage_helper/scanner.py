@@ -425,8 +425,20 @@ def _duplicate_findings(by_size: dict[int, list[Path]]) -> list[Finding]:
 
 
 def scan_orphans(appdata: Path | None = None, programdata: Path | None = None,
-                 installed_names: set[str] | None = None) -> list[Finding]:
-    """Folders in AppData/ProgramData whose name matches no installed app -> possible leftovers."""
+                 installed_names: set[str] | None = None, *,
+                 apps: list[InstalledApp] | None = None, roots: list[Path] | None = None,
+                 grace_days: int | None = None, running_names: set[str] | None = None,
+                 stats: dict | None = None) -> list[Finding]:
+    """AppData/ProgramData folders whose app no longer exists (ghost folders).
+
+    `full_scan` passes the full installed-app list (`apps`) and gets the
+    conservative ghost detector from `ghosts.find_ghost_folders()`. The legacy
+    appdata/programdata/installed_names path stays for direct callers/tests.
+    """
+    if apps is not None or roots is not None:
+        from .ghosts import find_ghost_folders
+        return find_ghost_folders(apps=apps, roots=roots, grace_days=grace_days,
+                                  running_names=running_names, stats=stats)
     if sys.platform.startswith("win"):
         if appdata is None:
             local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
@@ -573,7 +585,8 @@ def full_scan(**kwargs) -> tuple[list[InstalledApp], list[Finding]]:
     apps = inventory_apps(kwargs.pop("program_roots", None))
     installed_names = {a.name for a in apps}
     findings = dedupe_findings(
-        scan_junk(**kwargs) + scan_drive_junk() + scan_orphans(installed_names=installed_names))
+        scan_junk(**kwargs) + scan_drive_junk()
+        + scan_orphans(installed_names=installed_names, apps=apps))
     # RED: program folders themselves are informational only
     for a in apps:
         if a.install_location and is_protected_path(a.install_location):

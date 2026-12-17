@@ -21,7 +21,7 @@ class GuiSmokeTests(unittest.TestCase):
 
     def test_tabs_and_cards_exist(self):
         tabs = [self.app.nb.tab(i, "text") for i in self.app.nb.tabs()]
-        self.assertEqual(tabs, ["Scan results", "Biggest", "Duplicates", "Apps by drive", "Diff", "Quarantine"])
+        self.assertEqual(tabs, ["Scan results", "Biggest", "Duplicates", "Ghost folders", "Apps by drive", "Diff", "Quarantine"])
         self.assertTrue(len(self.app.drive_cards) >= 1)
 
     def test_scan_tree_columns(self):

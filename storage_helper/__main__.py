@@ -18,6 +18,7 @@ from .knowledge import explain, run_safe_action, system_cleanup_status
 from .snapshots import save_snapshot, save_snapshot_history, load_snapshot, diff_snapshots, format_diff
 from .models import fmt_size, Risk
 from .duplicates import find_duplicate_groups, DEFAULT_MIN_SIZE
+from .ghosts import find_ghost_folders, GHOST_CATEGORY, DEFAULT_GRACE_DAYS
 from .reports import normalize_report_data, report_from_snapshot, write_csv_report, write_html_report
 
 
@@ -440,6 +441,63 @@ def cmd_duplicates(args) -> int:
     return 0
 
 
+def cmd_ghosts(args) -> int:
+    stats: dict = {}
+    grace = args.grace_days if getattr(args, "grace_days", None) is not None else DEFAULT_GRACE_DAYS
+    findings = find_ghost_folders(grace_days=grace, stats=stats)
+    total = sum(f.size_bytes for f in findings)
+    print(f"Ghost folders: {len(findings)} · {fmt_size(total)}")
+    if stats.get("recent"):
+        print(f"Kept {stats['recent']} folder(s) changed in the last {grace:g} day(s) "
+              "(an app may still use them).")
+    referenced = stats.get("referenced_details") or []
+    if stats.get("referenced"):
+        print(f"Kept {stats['referenced']} folder(s) that existing software references "
+              f"(checked {stats.get('references', 0)} app/registry/startup/task/shortcut/PATH entries):")
+        for item in referenced[:30]:
+            print(f"  {item['path']}")
+            print(f"      referenced by: {', '.join(item['sources'])}")
+        if len(referenced) > 30:
+            print(f"  ... and {len(referenced) - 30} more")
+    if stats.get("truncated"):
+        print(f"Note: size walk hit the file cap in {stats['truncated']} folder(s).")
+    for f in findings:
+        print(f"  {fmt_size(f.size_bytes):>10}  {f.path}")
+        print(f"      {f.reason}")
+    if args.json:
+        Path(args.json).write_text(json.dumps({
+            "category": GHOST_CATEGORY,
+            "grace_days": grace,
+            "ghosts": [{**f.__dict__, "risk": f.risk.value} for f in findings],
+            "referenced": referenced,
+        }, indent=2), encoding="utf-8")
+        print(f"\nJSON written to {args.json}")
+    if not args.clean or not findings:
+        if findings and not args.clean:
+            print("\nNothing deleted. Preview only: add --clean --yes to quarantine these folders.")
+        return 0
+    if not args.yes:
+        print("\nDry run only. Add --yes to quarantine these ghost folders "
+              "(or add --permanent to delete them outright).")
+        res = clean(findings, confirm=False, categories={GHOST_CATEGORY},
+                    permanent=args.permanent)
+        print(f"Would handle {len(res['deleted'])} folders, {fmt_size(total)}.")
+        return 0
+    _ok, detail = create_restore_point()
+    print(f"\nRestore point: {detail}")
+    res = clean(findings, confirm=True, categories={GHOST_CATEGORY},
+                permanent=args.permanent)
+    print(f"Handled: {len(res['deleted'])} folders — quarantined "
+          f"{fmt_size(res['quarantined_bytes'])}, permanently freed "
+          f"{fmt_size(res['freed_bytes'])}")
+    if res.get("quarantine"):
+        print(f"Quarantine: {res['quarantine']}  "
+              "(restore from the Quarantine tab or purge to reclaim space)")
+    for s in res.get("skipped") or []:
+        print(f"  skipped: {s.get('path')}: {s.get('why')}")
+    return 0 if not res.get("skipped") else 1
+
+
 def cmd_report(args) -> int:
     if args.snapshot:
         data = report_from_snapshot(load_snapshot(Path(args.snapshot)))
@@ -513,6 +571,14 @@ def main(argv=None) -> int:
     du.add_argument("--max-files", type=int, default=200000)
     du.add_argument("--json", default=""); du.add_argument("--html", default="")
     du.add_argument("--csv", default=""); du.set_defaults(fn=cmd_duplicates)
+    gh = sub.add_parser("ghosts", help="find AppData folders left behind by uninstalled apps")
+    gh.add_argument("--json", default="")
+    gh.add_argument("--clean", action="store_true", help="offer deletion of found ghost folders")
+    gh.add_argument("--yes", action="store_true", help="execute --clean (default is quarantine)")
+    gh.add_argument("--permanent", action="store_true", help="permanent delete instead of quarantine")
+    gh.add_argument("--grace-days", type=float, default=None,
+                    help=f"keep folders changed in the last N days (default {DEFAULT_GRACE_DAYS})")
+    gh.set_defaults(fn=cmd_ghosts)
     rp = sub.add_parser("report")
     rp.add_argument("--snapshot", default="", help="build from a saved snapshot instead of a new scan")
     rp.add_argument("--html", default=""); rp.add_argument("--csv", default="")

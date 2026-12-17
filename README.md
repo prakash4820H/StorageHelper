@@ -16,6 +16,8 @@ python -m storage_helper scan --html report.html --csv report.csv :: offline HTM
 python -m storage_helper duplicates                 :: full-drive content-checked duplicate groups (read-only)
 python -m storage_helper duplicates --root E:\ --html dups.html :: scan one folder/share and export
 python -m storage_helper duplicates --root \\server\share --root \\wsl.localhost\Ubuntu :: SMB / WSL
+python -m storage_helper ghosts                      :: AppData folders left behind by uninstalled apps (read-only)
+python -m storage_helper ghosts --clean --yes        :: quarantine approved ghost folders (preview without --yes)
 python -m storage_helper report --snapshot snap.json --html report.html --csv report.csv :: report from snapshot
 python -m storage_helper scan --snapshot snap.json  :: save a snapshot for later diffing
 python -m storage_helper scan --snapshot-dir snapshots --keep 12 :: timestamped history + latest weekly.json
@@ -48,6 +50,7 @@ python -m storage_helper --version
 - **Scan tab** — two-row toolbar with an accent primary Scan button, full-text search (`Ctrl+F`, `Esc` clears) and risk/drive filters (the drive filter matches `C:` and `C:\` alike). Click a heading to sort (▲/▼ shown); rows are risk-tinted; only the first 3,000 matches are inserted so a 46k-finding scan stays responsive (the status line says how many are hidden). Double-click or press Enter for the Explain panel, which shows the full path and the safety verdict first
 - **Biggest tab** — biggest files/folders, each annotated with an explanation
 - **Duplicates tab** — full-drive content-checked duplicate groups (size → quick sample → full BLAKE2b). Shows a suggested keeper, extra space, and skips online-only cloud files. Nothing is deleted automatically. Export an offline HTML report from here.
+- **Ghost folders tab** — checks Local/Roaming/LocalLow AppData and ProgramData for folders no installed app, publisher, install folder, or running program matches. It also checks registry uninstall entries, Windows services, startup entries, recently run programs, shortcuts, scheduled tasks, environment/PATH, and running program paths; a folder referenced by any of them is kept and listed. System/Microsoft folders, links, and folders changed in the last 7 days are kept. Select rows and delete them only after confirmation; they go to Quarantine first.
 - **Apps by drive tab** — grouped by drive with strategy badges; select an app and Move/AI act on the selection via a target-drive dropdown (no typing names); move plans open in a dialog with steps, risks, and junction warnings
 - **Diff tab** — pick two snapshots, see what grew/shrank
 - **Quarantine tab** — browse quarantined items, restore one, purge one, or empty the quarantine (purging/emptying is what actually frees space); the tab shows the auto-purge policy
@@ -91,6 +94,11 @@ Apps have registry entries, services, and hardcoded paths — blindly copying a 
 5. **Manual** — a drive-root folder that looks like a source tree/repo (`.git`, `package.json`, `pyproject.toml`, `.sln`, …) is never offered a junction, and a drive-root folder without an installer-written uninstaller is not treated as an app at all, so code checkouts and portable tool folders stop appearing as movable apps.
 6. **Hard-blocked** — Windows, drivers, antivirus/security, Office, and licensed engineering software (SolidWorks, AutoCAD, ANSYS, MATLAB, Altium, Creo, Inventor, Revit, LabVIEW, CATIA, Abaqus…). Reinstall only.
 
+### Ghost folders
+- `ghosts` (and the GUI Ghost folders tab) scans AppData Local, Roaming, LocalLow, and ProgramData. A folder is flagged only when its name matches no installed app name, publisher, install-folder name, uninstaller name, running process, or Windows system allowlist; links/junctions are skipped and folders changed in the last 7 days are kept (`--grace-days N` changes that). Vendor containers are checked one level down so only the leftover child is offered.
+- Before offering a folder, it also searches usage evidence: registry uninstall entries, Windows services, Run/RunOnce startup keys, App Paths, recently run programs, Desktop/Start Menu shortcuts, scheduled tasks, environment/PATH programs, and running process executable paths. A folder referenced by any existing software is kept and printed under "Kept ... folder(s) that existing software references", with the source. Each ghost's reason line says how many evidence entries were checked with no reference found.
+- Nothing is deleted without approval: `ghosts --clean` is a dry run, `ghosts --clean --yes` quarantines (or add `--permanent`), and the GUI asks before moving selected folders to Quarantine. Findings use one category so the existing restore-point/quarantine/undo flow applies.
+
 ### Duplicates + reports
 - `duplicates` (and the GUI Duplicates tab) scans all drives or `--root` paths (including SMB shares and `\\wsl.localhost`). It groups by size, checks a quick sample, then streams a full BLAKE2b hash. Hardlinks are counted once; cloud placeholders are skipped; the suggested keeper is only a hint and nothing is deleted automatically.
 - `scan --html report.html --csv report.csv`, `duplicates --html ... --csv ...`, and `report --snapshot snap.json --html ... --csv ...` write offline reports. The HTML file has inline styles only and needs no network or extra package.
@@ -129,6 +137,7 @@ storage_helper/
   snapshots.py  scan snapshots + "what grew" diff
   filesystem.py cloud-placeholder detection + size-on-disk helpers
   duplicates.py full-drive duplicate groups with keeper suggestion
+  ghosts.py     ghost-folder detector (AppData leftovers of uninstalled apps, conservative matching)
   reports.py    offline HTML and CSV reports
   ai.py         optional Ollama planner (advisory only, bounded manifest, validated plans)
   __main__.py   CLI (drives / biggest / explain / system-cleanup / diff / scan / clean / quarantine / move)

@@ -21,6 +21,7 @@ from .knowledge import explain, run_safe_action, system_cleanup_status
 from .ai import summarize_report
 from .snapshots import load_snapshot, diff_snapshots, save_snapshot
 from .duplicates import find_duplicate_groups
+from .ghosts import find_ghost_folders, GHOST_CATEGORY
 from .reports import normalize_report_data, write_html_report
 from .models import fmt_size, Risk
 
@@ -287,6 +288,7 @@ class App(tk.Tk):
         self.scan_tab = ttk.Frame(self.nb); self.nb.add(self.scan_tab, text="Scan results")
         self.big_tab = ttk.Frame(self.nb); self.nb.add(self.big_tab, text="Biggest")
         self.duplicates_tab = ttk.Frame(self.nb); self.nb.add(self.duplicates_tab, text="Duplicates")
+        self.ghosts_tab = ttk.Frame(self.nb); self.nb.add(self.ghosts_tab, text="Ghost folders")
         self.apps_tab = ttk.Frame(self.nb); self.nb.add(self.apps_tab, text="Apps by drive")
         self.diff_tab = ttk.Frame(self.nb); self.nb.add(self.diff_tab, text="Diff")
         self.quarantine_tab = ttk.Frame(self.nb); self.nb.add(self.quarantine_tab, text="Quarantine")
@@ -294,6 +296,7 @@ class App(tk.Tk):
         self._build_scan_tab()
         self._build_big_tab()
         self._build_duplicates_tab()
+        self._build_ghosts_tab()
         self._build_apps_tab()
         self._build_diff_tab()
         self._build_quarantine_tab()
@@ -359,6 +362,7 @@ class App(tk.Tk):
             self.scan_tab: self._scan_status_text,
             self.big_tab: "Pick Biggest files or Biggest folders — select a result to explain it in the panel below.",
             self.duplicates_tab: "Find duplicates compares file contents. Suggested keeper is only a hint; nothing is deleted automatically.",
+            self.ghosts_tab: "Find ghost folders checks AppData for leftovers of uninstalled apps. Delete only what you approve; quarantine first.",
             self.apps_tab: "Select an app, choose a target drive, then Move selected… to see the plan first.",
             self.diff_tab: "Compare two saved snapshots to see what grew or shrank.",
             self.quarantine_tab: (
@@ -620,6 +624,94 @@ class App(tk.Tk):
                                     ("path", 360), ("keeper", 270)])
         self.dup_tree.bind("<<TreeviewSelect>>",
                            lambda e: self._explain_tree_row(self.dup_tree, 3))
+
+    def _build_ghosts_tab(self):
+        bar = ttk.Frame(self.ghosts_tab, style="Toolbar.TFrame", padding=(12, 8))
+        bar.pack(fill="x", padx=12, pady=(10, 4))
+        ttk.Button(bar, text="Find ghost folders", command=self.find_ghosts_ui).pack(side="left")
+        ttk.Button(bar, text="Delete selected…", command=self.delete_selected_ghosts).pack(side="left", padx=6)
+        self.ghost_label = ttk.Label(bar, text="", style="ToolbarMuted.TLabel")
+        self.ghost_label.pack(side="left", padx=8)
+        self.ghosts = []
+        self.ghost_tree = self._tree(self.ghosts_tab,
+                                     [("size", 100), ("path", 420), ("reason", 360)])
+        self.ghost_tree.bind("<<TreeviewSelect>>",
+                             lambda e: self._explain_tree_row(self.ghost_tree, 1))
+
+    def find_ghosts_ui(self):
+        self.nb.select(self.ghosts_tab)
+        if self._busy():
+            self.status.config(text=self._busy_text())
+            return
+        self.status.config(text="Finding ghost folders (checking installed apps, registry, startup items, shortcuts, tasks, running programs)…")
+
+        def work():
+            stats = {}
+            return find_ghost_folders(stats=stats), stats
+
+        def show(result):
+            findings, stats = result
+            self.ghosts = findings
+            for i in self.ghost_tree.get_children():
+                self.ghost_tree.delete(i)
+            for f in findings:
+                self.ghost_tree.insert("", "end", values=(fmt_size(f.size_bytes), f.path, f.reason))
+            total = sum(f.size_bytes for f in findings)
+            note = f"{len(findings)} ghost folders · {fmt_size(total)}" if findings else "No ghost folders found."
+            if stats.get("referenced"):
+                note += f" · kept {stats['referenced']} referenced by other software"
+            self.ghost_label.config(text=note)
+            self.status.config(text=f"Ghost folders: {note}")
+
+        self._start_guarded_worker(work, show,
+                                   title="Find ghost folders", cancellable=True, block_close=False)
+
+    def delete_selected_ghosts(self):
+        if self._busy():
+            self.status.config(text=self._busy_text())
+            return
+        sel = self.ghost_tree.selection()
+        if not sel:
+            messagebox.showinfo("Ghost folders", "Select ghost folder rows first.")
+            return
+        chosen_paths = {str(self.ghost_tree.item(i, "values")[1]) for i in sel}
+        chosen = [f for f in self.ghosts if f.path in chosen_paths]
+        if not chosen:
+            return
+        total = sum(f.size_bytes for f in chosen)
+        if not messagebox.askyesno(
+                "Delete ghost folders",
+                f"Move {_count(len(chosen), 'ghost folder')} ({fmt_size(total)}) to quarantine?\n\n"
+                "They stay undoable in the Quarantine tab until you purge them."):
+            return
+        self.status.config(text="Moving ghost folders to quarantine…")
+
+        def show(res):
+            self.refresh_quarantine()
+            self._ghosts_clean_done(res, chosen_paths)
+
+        self._start_guarded_worker(
+            lambda: clean(chosen, confirm=True, categories={GHOST_CATEGORY}),
+            show, title="Ghost folder cleanup failed")
+
+    def _ghosts_clean_done(self, res, chosen_paths):
+        n = sum(1 for d in res.get("deleted", []) if d.get("action") in ("quarantined", "deleted"))
+        lines = [f"Handled {_count(n, 'ghost folder')}."]
+        if res.get("quarantined_bytes"):
+            lines.append(f"Moved to quarantine: {fmt_size(res['quarantined_bytes'])} — "
+                         "space returns when you empty it (Quarantine tab).")
+        if res.get("freed_bytes"):
+            lines.append(f"Permanently freed: {fmt_size(res['freed_bytes'])}.")
+        if res.get("skipped"):
+            lines.append(f"Skipped {_count(len(res['skipped']), 'folder')} (still on disk).")
+        messagebox.showinfo("Ghost folders", "\n".join(lines))
+        self.ghosts = [f for f in self.ghosts if f.path not in chosen_paths]
+        for i in self.ghost_tree.get_children():
+            values = self.ghost_tree.item(i, "values")
+            if str(values[1]) in chosen_paths:
+                self.ghost_tree.delete(i)
+        self.ghost_label.config(text=f"{len(self.ghosts)} ghost folders left")
+        self.status.config(text="Ready.")
 
     def find_duplicates_ui(self):
         self.nb.select(self.duplicates_tab)

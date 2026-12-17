@@ -1,8 +1,40 @@
 # StorageHelper — Windows Drive Scanner, Safe Cleaner & App Mover
 
-A local Windows utility that scans every drive for junk, safely cleans only what's safe to delete, and moves apps between drives without breaking them (when it's actually possible) — with an optional local-AI planner.
+**The safest Windows storage cleaner: undo-first, no registry cleaning, no ads, local only.**
 
-**No installs needed** — just Python 3 (already on this machine). No hosting, accounts, telemetry, or cloud anything. The only network call the app can make is to your own local Ollama.
+StorageHelper scans every drive for junk, finds ghost AppData folders left behind by uninstalled apps, cleans only what is safe (quarantine-first and undoable), and moves apps between drives without breaking them when it is actually possible. It has an optional local-AI planner. No installer, no account, no telemetry, no cloud.
+
+## Screenshots
+
+Real screenshots of the v1.2.0 app on a 3-drive Windows PC (username changed to `user`).
+
+**Dashboard and scan results**
+
+![Dashboard](docs/screenshots/01-dashboard.png)
+
+**Scan results — 6,841 findings across three drives**
+
+![Scan results](docs/screenshots/02-scan.png)
+
+**Ghost folders — leftovers from apps that are no longer installed**
+
+![Ghost folders](docs/screenshots/03-ghost-folders.png)
+
+**Apps by drive — move plans with safety labels**
+
+![Apps by drive](docs/screenshots/05-apps-by-drive.png)
+
+## Download
+
+Get `StorageHelper.exe` (v1.2.0, one file, 13 MB) from the [GitHub Release](https://github.com/prakash4820H/StorageHelper/releases/tag/v1.2.0). The release also has `SHA256SUMS.txt`:
+
+```text
+286c468f7bfc2be56aadd94c0c1e0ccee75bcbc17b65605610511829b0a2b661  StorageHelper.exe
+```
+
+Verify it in PowerShell: `Get-FileHash .\StorageHelper.exe -Algorithm SHA256`.
+
+**Signing status:** the v1.2.0 exe is unsigned while the free SignPath Foundation application is pending. SmartScreen may warn on first run. The source code is open (MIT) and the checksum above lets you check the download.
 
 ## Quick start
 
@@ -115,9 +147,10 @@ Works with your local Ollama models: it uses `qwen3.5:4b-q4_K_M` when installed,
 - All AI I/O is logged to `ai_log.jsonl`. If Ollama isn't running, everything falls back gracefully.
 
 ## Free signing, privacy and distribution
-- See `SIGNING.md` for a free open-source signing path (SignPath Foundation) and winget steps. No paid certificate is required.
+- See `SIGNING.md` for the free SignPath Foundation signing steps and winget steps. No paid certificate is required.
 - See `PRIVACY.md` for the short privacy promise.
 - Run `scripts\write_checksums.ps1` after a build to write `dist\SHA256SUMS.txt` for release files.
+- Releases are published on [GitHub Releases](https://github.com/prakash4820H/StorageHelper/releases) with `StorageHelper.exe` and `SHA256SUMS.txt`.
 
 ## Trust positioning (the anti-CCleaner promise)
 - **No registry cleaner, ever** — Reddit consensus is they're harmful; we only *read* uninstall keys
@@ -141,10 +174,10 @@ storage_helper/
   reports.py    offline HTML and CSV reports
   ai.py         optional Ollama planner (advisory only, bounded manifest, validated plans)
   __main__.py   CLI (drives / biggest / explain / system-cleanup / diff / scan / clean / quarantine / move)
-  gui.py        Tkinter GUI: tabbed dark UI (scan/biggest/apps/diff/quarantine, explain panel, clean/move dialogs)
+  gui.py        Tkinter GUI: warm light tabbed workspace (scan/biggest/duplicates/ghost folders/apps by drive/diff/quarantine, explain panel, clean/move dialogs)
   launcher.py   exe entry point (GUI with no args, CLI with args)
 pyproject.toml  version, console entry point (storage-helper), ruff config
-tests/          unittest suite (250+ tests, incl. GUI smoke, CLI, content-hash, elevation and real-junction tests)
+tests/          unittest suite (320+ tests, incl. GUI smoke, CLI, content-hash, elevation and real-junction tests)
 run.bat         GUI launcher
 ```
 
@@ -174,7 +207,8 @@ python -m unittest discover -s tests -v
 | App mover (5 strategies) | Store → launcher-aware (Steam `.acf` / Epic `.item`) → reinstall → junction (launch-verified + rollback) → hard-blocked | Dry-run plans verified on real apps (Terraria `.acf` found, Office blocked) |
 | Snapshots + diff | Timestamped JSON snapshots; `diff` groups growth by top folder/category | Two-scan diff verified |
 | Optional local AI | Bounded 1-app manifest (~1.5k tokens), strict-JSON plans, code-validated, advisory only | Real Ollama plan + scan summary verified; fake-client tests for failure modes |
-| GUI | Dark tabbed UI: drive cards, debounced search + sortable scan columns, biggest, apps-by-drive, diff, quarantine (restore/purge/empty), explain panel with path + verdict, scrollable clean dialog with Cancel, themed move plan, cancellable scan/biggest with queue-based worker hand-off; scanning, system-cleanup detection and long actions run on worker threads | Driven walkthrough of every button, filter, sort, selection, dialog and cancel path against fixtures; min (1000×660) and tall (1160×900) window bounds checked; window-by-window renders; palette contrast computed in tests |
+| Ghost folder finder | Finds AppData/ProgramData leftovers with no matching app, service, startup entry, shortcut, task, or running program; keeps referenced and recent folders; quarantine-first cleanup | Unit tests + real run: 39 ghosts (1.1 GB), 27 referenced folders kept |
+| GUI | Warm light tabbed workspace: drive cards, debounced search + sortable scan columns, biggest, duplicates, ghost folders, apps-by-drive, diff, quarantine (restore/purge/empty), explain panel with path + verdict, scrollable clean dialog with Cancel, themed move plan, cancellable scan/biggest with queue-based worker hand-off; scanning, system-cleanup detection and long actions run on worker threads | Driven walkthrough of every button, filter, sort, selection, dialog and cancel path against fixtures; min (1000×660) and tall (1160×900) window bounds checked; window-by-window renders; palette contrast computed in tests |
 | Packaging | Spec included (no longer gitignored), single-file exe (icon, GUI+CLI dispatch), version/entry point, scheduled timestamped snapshots, CI with ruff + tests + exe smoke | Exe CLI smoke-verified; scheduler `-WhatIf` dry-run |
 
 ### Safety model (why this tool doesn't break PCs)
@@ -192,7 +226,7 @@ python -m unittest discover -s tests -v
 - Cyberpunk 2077 (62.2 GB) already on D: via Steam — no move needed
 
 ### Test coverage
-250+ unittest tests across scanner content-hash duplicate detection, drive-root app classification, quarantine honesty/purge/retention/GUI wiring, driven GUI walkthrough (every tab/control/dialog/cancel path), GUI layout/contrast/sort/filter/scroll-cap checks, junction-move preflight/cancel/byte-verification/real-rollback/launcher-selection, Windows.old real-path detection/guidance, per-item administrator retry (including locked-file and read-only handling), cleaner safety rails/quarantine round-trips, CLI Recycle-Bin routing, mover blocklist/fallback/rollback + a real junction create-and-remove test, AI manifest/validation/loop-cap, snapshots/history pruning, hardlink accounting, parallel biggest + truncation stats, launcher detection, and GUI smoke (sortable headings, system-cleanup routing). Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs ruff, the suite, `compileall`, builds the exe from the spec and smoke-tests it on Windows.
+320+ unittest tests across scanner content-hash duplicate detection, drive-root app classification, quarantine honesty/purge/retention/GUI wiring, driven GUI walkthrough (every tab/control/dialog/cancel path), GUI layout/contrast/sort/filter/scroll-cap checks, junction-move preflight/cancel/byte-verification/real-rollback/launcher-selection, Windows.old real-path detection/guidance, per-item administrator retry (including locked-file and read-only handling), cleaner safety rails/quarantine round-trips, CLI Recycle-Bin routing, mover blocklist/fallback/rollback + a real junction create-and-remove test, AI manifest/validation/loop-cap, snapshots/history pruning, hardlink accounting, parallel biggest + truncation stats, launcher detection, and GUI smoke (sortable headings, system-cleanup routing). Run: `python -m unittest discover -s tests -v`. CI (`.github/workflows/ci.yml`) runs ruff, the suite, `compileall`, builds the exe from the spec and smoke-tests it on Windows.
 
 ### What was deliberately NOT built
 - No registry cleaner (harmful — Reddit consensus, Microsoft guidance)
